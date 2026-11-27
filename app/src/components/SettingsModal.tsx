@@ -8,7 +8,7 @@ import {
   displayCombo,
   setShortcutCapturing,
 } from "../settings";
-import { THEME_NAMES, applyTheme, type Theme } from "../theme";
+import { THEME_NAMES, applyTheme, setGlassEffect, type Theme } from "../theme";
 
 export type SettingsTabKey = "appearance" | "timeline" | "shortcuts";
 
@@ -28,15 +28,9 @@ const FONTS: { label: string; value: string }[] = [
 ];
 
 const THEME_PREVIEW: Record<string, { a: string; b: string; c: string }> = {
-  dark: { a: "#101116", b: "#1d1f25", c: "#4ec9ff" },
-  light: { a: "#eef0f3", b: "#ffffff", c: "#1c7ed6" },
-  ocean: { a: "#0d1420", b: "#14202f", c: "#58c7f0" },
-  sepia: { a: "#171310", b: "#251e17", c: "#e0a458" },
-  glass: { a: "#0c1118", b: "#223140", c: "#4f9cf9" },
-  cinema: { a: "#0a0c11", b: "#171b23", c: "#2dd4bf" },
-  platinum: { a: "#0f1012", b: "#22252a", c: "#e8863c" },
-  aurora: { a: "#0a1322", b: "#223140", c: "#4f9cf9" },
-  filmlab: { a: "#14100b", b: "#2a2318", c: "#ffb454" },
+  dark: { a: "#0d0d0f", b: "#1c1c20", c: "#f5b544" },
+  light: { a: "#e9e9ec", b: "#ffffff", c: "#eb9f1f" },
+  film: { a: "#110e0b", b: "#211c17", c: "#ffb454" },
 };
 
 /** 设置弹窗:左侧 tab(外观/时间轴/快捷键),右侧内容。 */
@@ -114,7 +108,7 @@ export default function SettingsModal({ open, onClose, initialTab = null }: Sett
             <div>
               <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 10 }}>主题</div>
               <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
-                {(["dark", "light", "ocean", "sepia", "glass", "cinema", "platinum", "aurora", "filmlab"] as Theme[]).map((name) => {
+                {(["dark", "light", "film"] as Theme[]).map((name) => {
                   const meta = THEME_NAMES[name];
                   const active = settings.theme === name;
                   const pv = THEME_PREVIEW[name];
@@ -138,6 +132,19 @@ export default function SettingsModal({ open, onClose, initialTab = null }: Sett
                   );
                 })}
               </div>
+              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 10 }}>效果</div>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 16, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.glass)}
+                  onChange={(e) => {
+                    settings.set({ glass: e.target.checked });
+                    setGlassEffect(e.target.checked);
+                  }}
+                />
+                <span style={{ fontSize: 12 }}>毛玻璃效果</span>
+                <span style={{ fontSize: 10, color: "var(--text-dim)", marginLeft: "auto" }}>顶栏/弹窗/浮窗背景模糊;低性能设备建议关闭</span>
+              </label>
               <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 10 }}>主色</div>
               <div style={{ display: "flex", gap: 8, marginBottom: 16, alignItems: "center", flexWrap: "wrap" }}>
                 {ACCENTS.map((c) => (
