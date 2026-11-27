@@ -82,6 +82,8 @@ export default function MenuBar({ menus }: { menus: MenuDef[] }) {
           placement="bottomLeft"
           menu={{
             items: toAntdItems(m.items),
+            // 子菜单点击展开:悬停展开在长菜单里易误开/受鼠标路径影响
+            triggerSubMenuAction: "click",
           }}
         >
           <Button size="small" className="menu-trigger">

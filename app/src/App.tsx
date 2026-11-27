@@ -8,7 +8,7 @@ import Preview, { fitRect, nativeRect, rectsEq } from "./Preview";
 import Scopes from "./Scopes";
 import ExportDialog from "./ExportDialog";
 import AudioBus from "./AudioBus";
-import { FilmSlate, Export, Crosshair, FrameCorners, Magnet, ChartLine, Play, Pause, Stop } from "@phosphor-icons/react";
+import { FilmSlate, Export, Crosshair, FrameCorners, GearSix, Magnet, ChartLine, Play, Pause, Stop } from "@phosphor-icons/react";
 import TimecodeScrub from "./TimecodeScrub";
 import {
   Layout,
@@ -22,7 +22,9 @@ import {
 } from "flexlayout-react";
 import "flexlayout-react/style/dark.css";
 import { useEditor } from "./store";
-import { toggleTheme, THEME_NAMES, applyTheme, type Theme as ThemeName } from "./theme";
+import { loadLayoutPresets, saveLayoutPresets, applyLayoutPresetByName, activeLayoutName } from "./layouts";
+import LayoutsModal from "./LayoutsModal";
+import { toggleTheme, THEME_NAMES, applyTheme, setGlassEffect, type Theme as ThemeName } from "./theme";
 import { t } from "./i18n";
 import { useLang } from "./useLang";
 import MediaLibrary from "./MediaLibrary";
@@ -465,13 +467,14 @@ const buildDefaultLayout = (): IJsonModel => ({
     type: "row",
     weight: 100,
     children: [
-      { type: "tabset", weight: 19.5, children: [tabJson("media")] },
+      { type: "tabset", weight: 20, children: [tabJson("media")] },
       {
+        // 中央列纵向分割:预览在上(占大头),时间轴在下 —— 新版设计的核心比例
         type: "row",
-        weight: 60.5,
+        weight: 60,
         children: [
-          { type: "tabset", weight: 34, children: [tabJson("preview"), tabJson("player")] },
-          { type: "tabset", weight: 66, children: [tabJson("timeline")] },
+          { type: "tabset", weight: 58, children: [tabJson("preview"), tabJson("player")] },
+          { type: "tabset", weight: 42, children: [tabJson("timeline")] },
         ],
       },
       { type: "tabset", weight: 20, children: [tabJson("inspector")] },
@@ -588,6 +591,8 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
+  /// 布局方案弹窗。
+  const [layoutsOpen, setLayoutsOpen] = useState(false);
   /// 顶栏徽标:服务端存在新版本时为 true(按钮显示「有新版本」)。
   const [updateAvailable, setUpdateAvailable] = useState(false);
   /// 升级流程:downloading(进度条)/ done(提示运行安装包)。
@@ -615,6 +620,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
       setUpdateChecking(false);
     }
   }, []);
+
   const checkForUpdates = useCallback(() => void applyCheck(true), [applyCheck]);
   /// 启动静默检查一次:服务端有新版本时顶栏按钮自动变「有新版本」。
   useEffect(() => {
@@ -705,6 +711,49 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
     }
     syncHiddenFromLayout(m);
   };
+
+  const exportCurrentLayout = useCallback(async () => {
+    try {
+      const path = await saveDialog({
+        defaultPath: "mircut-layout.velayout.json",
+        filters: [{ name: "MirCut Layout", extensions: ["velayout"] }],
+      });
+      if (!path) return;
+      await invoke("write_text_file", {
+        path,
+        content: JSON.stringify({ app: "MirCut", type: "layout", version: 1, name: activeLayoutName() || "我的布局", savedAt: new Date().toISOString().slice(0, 10), layout: model.toJson() }, null, 2),
+      });
+      setStatus("布局已导出");
+    } catch (e) {
+      setStatus(`导出失败:${String(e).slice(0, 120)}`);
+    }
+  }, [model, setStatus]);
+
+  const importLayoutFromFile = useCallback(async () => {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        filters: [{ name: "MirCut Layout", extensions: ["velayout"] }],
+      });
+      const path = Array.isArray(picked) ? picked[0] : picked;
+      if (!path) return;
+      const content = await invoke<string>("read_text_file", { path });
+      const obj = JSON.parse(content) as { name?: string; savedAt?: string; layout?: unknown };
+      if (!obj?.name || !obj?.layout) {
+        setStatus("无效的布局文件");
+        return;
+      }
+      const presets = loadLayoutPresets();
+      const n = String(obj.name || "导入布局").slice(0, 40);
+      presets[n] = { name: n, savedAt: obj.savedAt ?? new Date().toISOString().slice(0, 10), json: obj.layout };
+      saveLayoutPresets(presets);
+      localStorage.setItem("veditor-dock-layout", JSON.stringify(obj.layout));
+      localStorage.setItem("veditor-layout-active", obj.name);
+      window.location.reload();
+    } catch (e) {
+      setStatus(`导入失败:${String(e).slice(0, 120)}`);
+    }
+  }, [setStatus, loadLayoutPresets]);
   // 稳定引用:Preview effect 依赖此回调,内联箭头函数会致其循环重建(崩溃教训)
   const clearAssetPreview = useCallback(() => setAssetPreview(null), []);
   const rafRef = useRef<number>(0);
@@ -752,6 +801,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
   /// 外观设置:主色 / 界面字体(设置弹窗配置,即时应用)。
   const appAccent = useAppSettings((st) => st.accent);
   const appFont = useAppSettings((st) => st.fontFamily);
+  const appGlass = useAppSettings((st) => st.glass);
 
   /// 外观应用:主色覆盖 --primary 组;界面字体写到根元素。
   useEffect(() => {
@@ -1073,7 +1123,26 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
     }
   }, []);
 
+  /// 新建/打开/导入都会替换当前工程:有内容时先确认,防丢稿。
+  const confirmDiscard = useCallback(
+    () =>
+      new Promise<boolean>((resolve) => {
+        if (!doc?.clips.length && !doc?.assets.length) return resolve(true);
+        AntdModal.confirm({
+          title: "当前工程尚未保存",
+          content: "继续操作将丢失未保存的内容。",
+          okText: "继续",
+          cancelText: "取消",
+          maskClosable: true,
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      }),
+    [doc]
+  );
+
   const onNewProject = useCallback(async () => {
+    if (!(await confirmDiscard())) return;
     try {
       await api.newProject();
       setProjectPath(null);
@@ -1083,7 +1152,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
       setStatus(`新建失败: ${e}`);
     }
     setFileMenuOpen(false);
-  }, []);
+  }, [confirmDiscard]);
 
   /// 保存:已有路径则直接存,否则弹框(等价另存为)。
   const onSaveProject = useCallback(async () => {
@@ -1124,7 +1193,9 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
     setFileMenuOpen(false);
   }, [projectPath, loadRecentProjects]);
 
-  const openProjectPath = useCallback(async (path: string) => {
+  const openProjectPath = useCallback(
+    async (path: string) => {
+    if (!(await confirmDiscard())) return;
     try {
       await api.openProject(path);
       setProjectPath(path);
@@ -1135,7 +1206,9 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
       setStatus(`打开失败: ${e}`);
     }
     setFileMenuOpen(false);
-  }, [loadRecentProjects]);
+    },
+    [confirmDiscard, loadRecentProjects]
+  );
 
   const onOpenProject = useCallback(async () => {
     const picked = await openDialog({
@@ -1152,6 +1225,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
     const picked = await openDialog({ multiple: false, directory: true });
     const dir = Array.isArray(picked) ? picked[0] : picked;
     if (!dir) return;
+    if (!(await confirmDiscard())) return;
     setStatus("导入剪映草稿...");
     try {
       await invoke("import_jianying", { draftDir: dir });
@@ -1161,7 +1235,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
     } catch (e) {
       setStatus(`导入失败: ${e}`);
     }
-  }, []);
+  }, [confirmDiscard]);
 
   const onClipMove = useCallback(
     async (clipId: string, newStart: number, trackId: string, laneHint?: "Video" | "Audio") => {
@@ -1725,6 +1799,10 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
       if (isShortcutCapturing()) {
         return;
       }
+      // 任何弹窗打开(设置/关于/更新/布局/导出)时,单键快捷键全部让位
+      if ([...document.querySelectorAll(".ant-modal-wrap")].some((m) => getComputedStyle(m).display !== "none")) {
+        return;
+      }
       const seekTo = (t: number) => {
         playheadRef.current = Math.max(0, t);
         setPlayhead(playheadRef.current);
@@ -1742,6 +1820,10 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
         } else if (k === "s") {
           e.preventDefault();
           onSaveProject();
+        } else if (k === ",") {
+          e.preventDefault();
+          setSettingsTab(null);
+          setSettingsOpen(true);
         }
         return;
       }
@@ -1752,7 +1834,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
       const combo = normalizeCombo(e);
       if (!combo) return;
       const bound = { ...DEFAULT_SHORTCUTS, ...useAppSettings.getState().shortcuts };
-      const action = Object.entries(bound).find(([, c]) => c === combo)?.[1];
+      const action = Object.entries(bound).find(([, c]) => c === combo)?.[0];
       if (!action) return;
       e.preventDefault();
       switch (action) {
@@ -1764,6 +1846,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
           onRemove();
           break;
         case "playPause":
+          if (e.repeat) break; // 按住空格的按键重复不触发
           // 空格手型模式(设置开启):按住 = 手型拖拽,松开时若未拖拽才切换播放
           if (useAppSettings.getState().spaceHand) {
             setSpaceHeld(true);
@@ -1950,7 +2033,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
   return (
     <ConfigProvider theme={buildAntdTheme(theme, appAccent)} locale={lang === "zh" ? zhCN : enUS} autoInsertSpaceInButton={false}>
     <ClickSpark sparkColor={theme !== "light" ? "#4ec9ff" : "#1c7ed6"}>
-    <div style={{ fontFamily: "sans-serif", background: "var(--bg)", color: "var(--text)", minHeight: "100vh", display: "flex", flexDirection: "column" }}>
+    <div style={{ background: "var(--bg)", color: "var(--text)", minHeight: "100vh", display: "flex", flexDirection: "column" }}>
       {/* 顶栏:Logo + 菜单栏 + 导出 */}
       <header style={{ display: "flex", alignItems: "center", gap: 12, padding: "6px 16px", background: "var(--header)", borderBottom: "1px solid var(--border)" }}>
         <FilmSlate size={22} />
@@ -1960,7 +2043,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
         <MenuBar
           menus={[
             {
-              label: t("menu.project"),
+              label: t("menu.file"),
               items: [
                 { label: t("menu.new"), hint: "Ctrl+N", fn: onNewProject },
                 { label: t("menu.open"), hint: "Ctrl+O", fn: onOpenProject },
@@ -1968,7 +2051,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
                 { label: t("menu.saveAs"), fn: onSaveAsProject },
                 { label: t("menu.importJianying"), fn: onImportJianying },
                 { separator: true },
-                { label: t("menu.checkUpdate"), fn: () => void checkForUpdates() },
+                { label: t("menu.checkUpdate"), fn: () => { void checkForUpdates(); setUpdateOpen(true); } },
                 ...(recentProjects.length > 0
                   ? ([{ label: t("menu.recent"), disabled: true }] as MenuItem[])
                   : []),
@@ -1980,7 +2063,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
               ],
             },
             {
-              label: t("menu.edit"),
+              label: t("menu.clips"),
               items: [
                 { label: t("menu.undo"), hint: "Ctrl+Z", fn: onUndo },
                 { label: t("menu.redo"), hint: "Ctrl+Shift+Z", fn: onRedo },
@@ -1990,55 +2073,18 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
                 { label: t("menu.ripple"), fn: onRippleDelete, disabled: !selected },
                 { separator: true },
                 { label: t("menu.newFileTrack"), fn: onCreateFileTrack },
-              ],
-            },
-            {
-              label: t("menu.image"),
-              items: [
+                { separator: true },
                 {
                   label: t("menu.imageSize"),
                   children: [
-                    {
-                      label: t("image.fill"),
-                      hint: t("image.fillHint"),
-                      checked: imageSizeMode === "fill",
-                      disabled: !imageSelReady,
-                      fn: () => void onSetImageSize("fill"),
-                    },
-                    {
-                      label: t("image.fit"),
-                      hint: t("image.fitHint"),
-                      checked: imageSizeMode === "fit",
-                      disabled: !imageSelReady,
-                      fn: () => void onSetImageSize("fit"),
-                    },
-                    {
-                      label: t("image.native"),
-                      checked: imageSizeMode === "native",
-                      disabled: !imageSelReady,
-                      fn: () => void onSetImageSize("native"),
-                    },
+                    { label: t("image.fill"), hint: t("image.fillHint"), checked: imageSizeMode === "fill", disabled: !imageSelReady, fn: () => void onSetImageSize("fill") },
+                    { label: t("image.fit"), hint: t("image.fitHint"), checked: imageSizeMode === "fit", disabled: !imageSelReady, fn: () => void onSetImageSize("fit") },
+                    { label: t("image.native"), checked: imageSizeMode === "native", disabled: !imageSelReady, fn: () => void onSetImageSize("native") },
                   ],
                 },
-              ],
-            },
-            {
-              label: t("menu.layout"),
-              items: [
-                {
-                  label: t("menu.saveLayout"),
-                  fn: () => persistLayout(model),
-                },
-                {
-                  label: t("menu.resetLayout"),
-                  fn: () => {
-                    localStorage.removeItem("veditor-dock-layout");
-                    const fresh = Model.fromJson(buildDefaultLayout());
-                    modelRef0.current = fresh;
-                    setModel(fresh);
-                    setHiddenPanels([]);
-                  },
-                },
+                { separator: true },
+                { label: t("menu.beats"), fn: onDetectBeats },
+                { label: t("menu.removeSilence"), fn: onRemoveSilence },
               ],
             },
             {
@@ -2055,47 +2101,60 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
                   checked: !hiddenPanels.includes(id),
                   fn: () => togglePanelVisible(id),
                 })),
-              ],
-            },
-            {
-              label: t("menu.theme"),
-              items: [
-                ...(["dark", "light", "ocean", "sepia", "glass", "cinema", "platinum", "aurora", "filmlab"] as ThemeName[]).map(
-                  (name) => ({
-                    label: THEME_NAMES[name][lang === "en" ? "en" : "zh"],
-                    checked: theme === name,
-                    fn: () => {
-                      setTheme(name);
-                      applyTheme(name);
-                      useAppSettings.getState().set({ theme: name });
-                    },
-                  })
-                ),
                 { separator: true },
-                { label: t("menu.themeToggle"), fn: () => setTheme(toggleTheme()) },
-              ],
-            },
-            {
-              label: t("menu.language"),
-              items: [
-                { label: "中文", checked: lang === "zh", fn: () => setLangState("zh") },
-                { label: "English", checked: lang === "en", fn: () => setLangState("en") },
-              ],
-            },
-            {
-              label: t("menu.tools"),
-              items: [
-                { label: t("menu.beats"), fn: onDetectBeats },
-                { label: t("menu.removeSilence"), fn: onRemoveSilence },
-              ],
-            },
-            {
-              label: t("menu.settings"),
-              items: [
+                { label: t("menu.saveLayout"), fn: () => persistLayout(model) },
+                {
+                  label: t("menu.resetLayout"),
+                  fn: () => {
+                    localStorage.removeItem("veditor-dock-layout");
+                    localStorage.removeItem("veditor-layout-active");
+                    const fresh = Model.fromJson(buildDefaultLayout());
+                    modelRef0.current = fresh;
+                    setModel(fresh);
+                    setHiddenPanels([]);
+                  },
+                },
+                {
+                  label: t("menu.layoutPresets"),
+                  children: Object.entries(loadLayoutPresets()).length
+                    ? Object.entries(loadLayoutPresets()).map(([n, p]) => ({
+                        label: n,
+                        checked: localStorage.getItem("veditor-layout-active") === n,
+                        fn: () => applyLayoutPresetByName(n),
+                      }))
+                    : [{ label: t("layouts.empty"), disabled: true }],
+                },
+                { label: t("menu.manageLayouts"), fn: () => setLayoutsOpen(true) },
+                { separator: true },
+                { label: t("menu.exportLayout"), fn: () => void exportCurrentLayout() },
+                { label: t("menu.importLayout"), fn: () => void importLayoutFromFile() },
+                { separator: true },
+                {
+                  label: t("menu.theme"),
+                  children: [
+                    ...(["dark", "light", "film"] as ThemeName[]).map((name) => ({
+                      label: THEME_NAMES[name][lang === "en" ? "en" : "zh"],
+                      checked: theme === name,
+                      fn: () => {
+                        setTheme(name);
+                        applyTheme(name);
+                        useAppSettings.getState().set({ theme: name });
+                      },
+                    })),
+                    { separator: true },
+                    { label: t("menu.themeToggle"), fn: () => { const n = toggleTheme(); setTheme(n); useAppSettings.getState().set({ theme: n }); } },
+                    { label: t("menu.glass"), checked: appGlass, fn: () => { const on = !useAppSettings.getState().glass; setGlassEffect(on); useAppSettings.getState().set({ glass: on }); } },
+                  ],
+                },
+                {
+                  label: t("menu.language"),
+                  children: [
+                    { label: "中文", checked: lang === "zh", fn: () => setLangState("zh") },
+                    { label: "English", checked: lang === "en", fn: () => setLangState("en") },
+                  ],
+                },
+                { separator: true },
                 { label: t("menu.openSettings"), hint: "Ctrl+,", fn: () => { setSettingsTab(null); setSettingsOpen(true); } },
-                { separator: true },
-                { label: t("menu.settingsAppearance"), fn: () => { setSettingsTab("appearance"); setSettingsOpen(true); } },
-                { label: t("menu.settingsShortcuts"), fn: () => { setSettingsTab("shortcuts"); setSettingsOpen(true); } },
               ],
             },
             {
@@ -2108,6 +2167,24 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
           ]}
         />
         <span style={{ flex: 1 }} />
+        {updateAvailable && (
+          <button
+            className="update-hint"
+            onClick={() => { void checkForUpdates(); setUpdateOpen(true); }}
+            title={t("update.hasNew")}
+          >
+            <i className="dot" />
+            {t("update.hasNew")}
+          </button>
+        )}
+        <button
+          className="btn sm icon"
+          title={`${t("menu.openSettings")} Ctrl+,`}
+          aria-label={t("menu.openSettings")}
+          onClick={() => { setSettingsTab(null); setSettingsOpen(true); }}
+        >
+          <GearSix size={14} />
+        </button>
         <AntdButton type="primary" icon={<Export size={14} />} onClick={() => setExportDialog(true)} style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 28 }}>{t("menu.export")}</AntdButton>
         <span
           title={`${t("about.version")} ${APP_VERSION}`}
@@ -2115,18 +2192,6 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
         >
           v{APP_VERSION}
         </span>
-        <AntdButton
-          type={updateAvailable ? "primary" : "default"}
-          onClick={() => void checkForUpdates()}
-          style={{
-            display: "inline-flex", alignItems: "center", gap: 6, height: 28,
-            ...(updateAvailable
-              ? { background: "linear-gradient(135deg, var(--accent), var(--primary))", borderColor: "transparent", color: "var(--bg)", fontWeight: 600 }
-              : {}),
-          }}
-        >
-          {updateAvailable ? t("update.hasNew") : t("menu.checkUpdate")}
-        </AntdButton>
       </header>
 
       <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
@@ -2234,6 +2299,9 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
         )}
       </AntdModal>
 
+      {/* 布局方案管理弹窗 */}
+      <LayoutsModal open={layoutsOpen} onClose={() => setLayoutsOpen(false)} model={model} />
+
       {/* 关于弹窗(结构参考 opennex 关于窗口) */}
       <AntdModal open={aboutOpen} title={null} footer={null} onCancel={() => setAboutOpen(false)} width={460}>
         <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, textAlign: "center", marginBottom: 14 }}>
@@ -2249,7 +2317,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0" }}>
             <span style={{ color: "var(--text-dim)" }}>{t("about.homepage")}</span>
-            <a href="https://veditor.app" target="_blank" rel="noreferrer" style={{ color: "var(--primary)" }}>veditor.app ↗</a>
+            <a href="https://mircut.zeadix.com" target="_blank" rel="noreferrer" style={{ color: "var(--primary)" }}>mircut.zeadix.com ↗</a>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0" }}>
             <span style={{ color: "var(--text-dim)" }}>{t("about.source")}</span>

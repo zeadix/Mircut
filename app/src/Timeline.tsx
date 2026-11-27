@@ -286,6 +286,49 @@ function computeClipRow(
   return null;
 }
 
+/// 片段特效小徽标(调色/LUT/变速/入场/出场/抠像;画在块内右下,最多 3 个 + 「+」)。
+function drawFxChips(
+  ctx: CanvasRenderingContext2D,
+  clip: Pick<Clip, "speed" | "fx">,
+  x: number,
+  top: number,
+  h: number,
+  cw: number,
+  vx0: number,
+  vx1: number,
+  preview: boolean
+) {
+  const fx0 = clip.fx;
+  if (!fx0) return;
+  const g = fx0.grade;
+  const chips: string[] = [];
+  if (g && (Math.abs(g.brightness ?? 0) > 0.001 || Math.abs((g.contrast ?? 1) - 1) > 0.001 || Math.abs((g.saturation ?? 1) - 1) > 0.001 || Math.abs(g.temperature ?? 0) > 0.001)) chips.push("调色");
+  if (fx0.lut) chips.push("LUT");
+  const spd = clip.speed ?? 1;
+  if (spd !== 1 && spd !== 0) chips.push("变速");
+  if (fx0.enter) chips.push("入场");
+  if (fx0.exit) chips.push("出场");
+  if (fx0.chroma_key) chips.push("抠像");
+  if (fx0.alpha_matting) chips.push("AI 抠像");
+  if (!chips.length || cw < 64 || !preview) return;
+  ctx.font = "10px sans-serif";
+  let cx = Math.max(x + 6, vx0 + 6);
+  const cy = top + h - 20;
+  let drawn = 0;
+  for (const c of chips) {
+    const w = ctx.measureText(c).width + 10;
+    if (cx + w > Math.min(x + cw - 4, vx1 - 2)) break;
+    ctx.fillStyle = "rgba(8, 10, 14, 0.72)";
+    rrPath(ctx, cx, cy, w, 14, 3);
+    ctx.fill();
+    ctx.fillStyle = "#f2f2f4";
+    ctx.fillText(c, cx + 5, cy + 10.5);
+    cx += w + 4;
+    drawn++;
+    if (drawn >= 4) break;
+  }
+}
+
 function TimelineInner({
   doc,
   playheadTicks,
@@ -353,9 +396,18 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
   /// 元素块预览:开启 = 片段内绘制帧图像/图片/文字/波形;关闭 = 按类型纯色块,省渲染。
   const clipPreview = useAppSettings((st) => st.clipPreview);
   const setClipPreview = (v: boolean) => useAppSettings.getState().set({ clipPreview: v });
+  const rulerScrubRef = useRef(false);
+  /// 选中单块的范围(标尺琥珀条);多选/无选中不显示。
+  const selRange = (() => {
+    if (selectedClipIds.length !== 1) return null;
+    const c = doc.clips.find((x) => x.id === selectedClipIds[0]);
+    return c ? { start: c.start, dur: c.duration } : null;
+  })();
   useEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap || !autoFollow) return;
+    // 拖播放头/标尺刮擦/任何块拖拽进行中:不重新居中(否则滚动改变光标下的时间映射,越拖越跑)
+    if (playheadDragRef.current?.active || dragRef.current || rulerScrubRef.current) return;
     const viewW = wrap.clientWidth;
     const contentPx = contentEndTick * pxPerTick;
     if (contentPx <= viewW) {
@@ -705,7 +757,10 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
           ctx.fillText(`${durS.toFixed(1)}s`, x + 5, videoTop + videoH - 4);
         }
       }
+      // 特效徽标(块内右下;仅代表块画一次,避免与音频层重复)
+      drawFxChips(ctx, clip, x, videoTop, videoH, cw, vx0, vx1, preview);
     }
+    
 
     // 4. 音频渲染:仅纯音频块(音乐等独立音频)。
     //    视频块的音频层不再显示(波形/包络/淡入淡出只属纯音频块),
@@ -794,6 +849,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
 
           // ===== 音量包络曲线(常显;仅曲线编辑模式下可交互修改) =====
           if (videoH > 0 && cw > 2) {
+            ctx.lineWidth = 1.5;
             const envLaneTop = videoTop + 2;
             const envLaneH = videoH - 4;
             const kfs = audioClip.fx?.volume?.keyframes ?? [];
@@ -1110,7 +1166,9 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
       if (isAudioBlock && h >= 18 && cw > 8) {
         const kfs = clip.fx?.volume?.keyframes ?? [];
         const vAt = (tl: number) => valueAt(kfs, tl) ?? clip.volume;
-        ctx.strokeStyle = "rgba(255,255,255,0.55)";
+        // 与文件块包络同色(clipEnv):同一语言,不随主题失配
+        ctx.strokeStyle = canvasColor("clipEnv");
+        ctx.lineWidth = 1.5;
         ctx.beginPath();
         const ex0 = Math.max(x, vx0);
         const ex1 = Math.min(x + cw, vx1);
@@ -1191,6 +1249,8 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
         const name = asset?.name ?? asset?.path.split("/").pop() ?? clip.id;
         ctx.fillText(name.slice(0, 18), x + 4, laneTop + h - 3, Math.max(cw - 8, 2));
       }
+      // 特效徽标(块内右下;避开名称行与修剪把手,高度足够才画)
+      if (!isAudioBlock && h >= 30) drawFxChips(ctx, clip, x, laneTop, h - 14, cw, vx0, vx1, clipPreview);
     }
 
     // ===== 曲线编辑模式遮罩:非编辑块整体盖浅色罩并封锁 =====
@@ -1590,8 +1650,9 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
           if (!clipId) return null;
           const bx0 = b.start * pxPerTick;
           const bx1 = (b.start + b.duration) * pxPerTick;
-          if (px - bx0 <= EDGE_HIT_PX) return { clipId, edge: "left" };
-          if (bx1 - px <= EDGE_HIT_PX) return { clipId, edge: "right" };
+          const ez = Math.min(EDGE_HIT_PX, (bx1 - bx0) / 4); // 窄块:热区随块宽收缩,保证中部可整体拖动
+          if (px - bx0 <= ez) return { clipId, edge: "left" };
+          if (bx1 - px <= ez) return { clipId, edge: "right" };
           return { clipId, edge: "body" };
         }
         // 未压在块上:边缘 ±EDGE_HIT_PX 内可从块外抓取修剪
@@ -1645,8 +1706,9 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
       const x0 = c.start * pxPerTick;
       const x1 = (c.start + c.duration) * pxPerTick;
       if (t >= c.start && t < c.start + c.duration) {
-        if (px - x0 <= EDGE_HIT_PX) return { clipId: c.id, edge: "left" };
-        if (x1 - px <= EDGE_HIT_PX) return { clipId: c.id, edge: "right" };
+        const ez = Math.min(EDGE_HIT_PX, (x1 - x0) / 4); // 窄块:热区随块宽收缩
+        if (px - x0 <= ez) return { clipId: c.id, edge: "left" };
+        if (x1 - px <= ez) return { clipId: c.id, edge: "right" };
         return { clipId: c.id, edge: "body" };
       }
     }
@@ -1985,8 +2047,8 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
     if (d.kind === "move") {
       const rectC = canvasRef.current?.getBoundingClientRect();
       const yIn = rectC ? e.clientY - rectC.top : 0;
-      // 找 yIn 落在哪个 canvas 行
-      let targetCanvasRow = 0;
+      // 找 yIn 落在哪个 canvas 行;拖出轨道区(刻度/底部空白)保持原行,绝不落到第 0 行
+      let targetCanvasRow = -1;
       let acc = 0;
       for (let cr = 0; cr < geo.rowH.length; cr++) {
         const rh = geo.rowH[cr];
@@ -1996,6 +2058,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
         }
         acc += rh;
       }
+      if (targetCanvasRow < 0) targetCanvasRow = d.fromRow;
       // 找目标 canvas 行对应的轨道索引及 lane
       let targetTrackIdx = -1;
       let targetLaneInFile: "Video" | "Audio" | "Time" | null = null;
@@ -2613,6 +2676,8 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
             contentW={contentW}
             hang
             onSeekTicks={onSeek}
+            scrubRef={rulerScrubRef}
+            range={selRange}
           />
         </div>
       </div>
@@ -2999,6 +3064,8 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
             viewW={viewWRef.current}
             contentW={contentW}
             onSeekTicks={onSeek}
+            scrubRef={rulerScrubRef}
+            range={selRange}
           />
         </div>
       </div>
@@ -3268,6 +3335,10 @@ function RulerBar({
   /// 刻度线从顶边垂下(上方刻度尺;默认从底边向上)。
   hang,
   onSeekTicks,
+  /// 刮擦进行中标记(父组件用于暂停自动跟随)。
+  scrubRef,
+  /// 选中片段范围(标尺下缘琥珀条,同原型)。
+  range,
 }: {
   num: number;
   pxPerTick: number;
@@ -3276,6 +3347,8 @@ function RulerBar({
   contentW: number;
   hang?: boolean;
   onSeekTicks?: (t: number) => void;
+  scrubRef?: { current: boolean };
+  range?: { start: number; dur: number } | null;
 }) {
   const barRef = useRef<HTMLDivElement>(null);
   const scrubbing = useRef(false);
@@ -3361,6 +3434,7 @@ function RulerBar({
         if (!onSeekTicks) return;
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
         scrubbing.current = true;
+        if (scrubRef) scrubRef.current = true;
         onSeekTicks(toTicks(e.clientX));
       }}
       onPointerMove={(e) => {
@@ -3369,11 +3443,27 @@ function RulerBar({
       }}
       onPointerUp={(e) => {
         scrubbing.current = false;
+        if (scrubRef) scrubRef.current = false;
         (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
       }}
-      onPointerCancel={() => { scrubbing.current = false; }}
+      onPointerCancel={() => { scrubbing.current = false; if (scrubRef) scrubRef.current = false; }}
     >
       <div style={{ position: "absolute", inset: 0, width: contentW }}>{ticks}</div>
+      {range && (
+        <div
+          style={{
+            position: "absolute",
+            left: range.start * pxPerTick - scrollX,
+            width: Math.max(2, range.dur * pxPerTick),
+            bottom: 0,
+            height: 3,
+            borderRadius: 2,
+            background: "var(--accent)",
+            opacity: 0.9,
+            pointerEvents: "none",
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { installMockTauri } from "./mockTauri";
-import { initTheme, applyTheme, type Theme } from "./theme";
+import { initTheme, applyTheme, THEME_MIGRATE } from "./theme";
 import { initLang } from "./i18n";
 import App from "./App";
 import "./styles.css";
@@ -14,7 +14,8 @@ initTheme();
 try {
   const raw = localStorage.getItem("veditor-settings");
   const t = raw ? (JSON.parse(raw)?.theme as string) : "";
-  if (t && ["light", "dark", "ocean", "sepia", "glass", "cinema", "platinum", "aurora", "filmlab"].includes(t)) applyTheme(t as Theme);
+  const migrated = t ? THEME_MIGRATE[t] : undefined;
+  if (migrated) applyTheme(migrated);
 } catch {
   /* 忽略 */
 }

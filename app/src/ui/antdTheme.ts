@@ -2,66 +2,35 @@ import { theme as antdTheme, type ThemeConfig } from "antd";
 import type { Theme } from "../theme";
 
 /**
- * antd 主题桥:每套主题独立完整色板(与 styles.css 的 CSS 变量同源取值),
+ * antd 主题桥:三套主题独立完整色板(与 styles.css 的 CSS 变量同源取值),
  * 主交互色可由用户设置覆盖(accent)。
  */
 
 interface Palette {
   bg: string; panel: string; header: string; card: string;
   border: string; borderStrong: string; text: string; textDim: string;
-  surface: string; primary: string; ok: string;
+  surface: string; elev: string; primary: string; ok: string;
 }
 
 const PALETTES: Record<Theme, Palette> = {
   dark: {
-    bg: "#101116", panel: "#16171c", header: "#191a20", card: "#1d1f25",
-    border: "#26282f", borderStrong: "#34363f", text: "#e7e9ee", textDim: "#9098a6",
-    surface: "#22242b", primary: "#4ec9ff", ok: "#7ed957",
+    bg: "#0d0d0f", panel: "#151518", header: "#151518", card: "#1c1c20",
+    border: "#26262b", borderStrong: "#3a3a42", text: "#ededf0", textDim: "#a6a6b0",
+    surface: "#26262b", elev: "#26262b", primary: "#f5b544", ok: "#39c99a",
   },
   light: {
-    bg: "#eef0f3", panel: "#ffffff", header: "#f7f8fa", card: "#ffffff",
-    border: "#d8dce2", borderStrong: "#b6bcc6", text: "#1c2127", textDim: "#667080",
-    surface: "#e7eaee", primary: "#1c7ed6", ok: "#2f9e44",
+    bg: "#e9e9ec", panel: "#f7f7f9", header: "#f7f7f9", card: "#ffffff",
+    border: "#d9dade", borderStrong: "#b9bcc4", text: "#1a1a1f", textDim: "#585862",
+    surface: "#e9e9ee", elev: "#ffffff", primary: "#eb9f1f", ok: "#0b9c74",
   },
-  ocean: {
-    bg: "#0d1420", panel: "#101a29", header: "#12203a", card: "#14202f",
-    border: "#1e3048", borderStrong: "#2b4468", text: "#dfeaf5", textDim: "#7e9ab8",
-    surface: "#18263a", primary: "#58c7f0", ok: "#4fd6b8",
-  },
-  sepia: {
-    bg: "#171310", panel: "#1c1712", header: "#201a14", card: "#251e17",
-    border: "#35291e", borderStrong: "#4a3a2b", text: "#ede4d8", textDim: "#a89880",
-    surface: "#2b231b", primary: "#e0a458", ok: "#b5cc74",
-  },
-  // 玻璃浮层:antd 弹层用实色近似(styles.css 里是真半透明 + blur)
-  glass: {
-    bg: "#0c1118", panel: "#131b26", header: "#16202c", card: "#1a2430",
-    border: "#263647", borderStrong: "#3a516b", text: "#eaf1f6", textDim: "#97aabb",
-    surface: "#223140", primary: "#4f9cf9", ok: "#4ade80",
-  },
-  cinema: {
-    bg: "#0a0c11", panel: "#11141b", header: "#151923", card: "#171b23",
-    border: "#222a35", borderStrong: "#2f3a47", text: "#e9edf3", textDim: "#8b93a3",
-    surface: "#1a1f28", primary: "#2dd4bf", ok: "#4ade80",
-  },
-  platinum: {
-    bg: "#0f1012", panel: "#17181b", header: "#131518", card: "#1d1f22",
-    border: "#2a2c31", borderStrong: "#3a3d43", text: "#dfe2e6", textDim: "#8b9198",
-    surface: "#22252a", primary: "#e8863c", ok: "#4fd6b8",
-  },
-  aurora: {
-    bg: "#0a1322", panel: "#131b26", header: "#16202c", card: "#1a2430",
-    border: "#263647", borderStrong: "#3a516b", text: "#eaf2f9", textDim: "#9db2c4",
-    surface: "#223140", primary: "#4f9cf9", ok: "#4ade80",
-  },
-  filmlab: {
-    bg: "#14100b", panel: "#1e1811", header: "#241d14", card: "#241d14",
-    border: "#3a2f1e", borderStrong: "#55452a", text: "#f0e4c8", textDim: "#a89877",
-    surface: "#2a2318", primary: "#ffb454", ok: "#a5cc74",
+  film: {
+    bg: "#110e0b", panel: "#191511", header: "#191511", card: "#211c17",
+    border: "#2e2820", borderStrong: "#453b2d", text: "#f1e9dc", textDim: "#b3a793",
+    surface: "#2c251e", elev: "#2a241d", primary: "#ffb454", ok: "#5cc9a0",
   },
 };
 
-const DARK_THEMES: Theme[] = ["dark", "ocean", "sepia", "glass", "cinema", "platinum", "aurora", "filmlab"];
+const DARK_THEMES: Theme[] = ["dark", "film"];
 
 export function buildAntdTheme(theme: Theme, accent?: string): ThemeConfig {
   const dark = DARK_THEMES.includes(theme);
@@ -79,9 +48,11 @@ export function buildAntdTheme(theme: Theme, accent?: string): ThemeConfig {
       colorText: c.text,
       colorTextSecondary: c.textDim,
       colorTextTertiary: c.textDim,
+      // 实心按钮文字:琥珀底配深墨字(白字在琥珀底上对比度只有 1.9:1)
+      colorTextLightSolid: "#1c1303",
       colorBgBase: c.bg,
       colorBgContainer: c.card,
-      colorBgElevated: dark ? "#22242c" : "#ffffff",
+      colorBgElevated: c.elev,
       colorBgLayout: c.bg,
       colorBorder: c.borderStrong,
       colorBorderSecondary: c.border,
@@ -96,7 +67,7 @@ export function buildAntdTheme(theme: Theme, accent?: string): ThemeConfig {
         itemHeight: 30, fontSize: 12, itemMarginInline: 6, itemBorderRadius: 5,
         itemColor: c.text, itemHoverColor: primary, itemSelectedColor: primary,
         itemSelectedBg: hoverBg,
-        popupBg: dark ? "#22242c" : "#ffffff",
+        popupBg: c.elev,
       },
       Button: { paddingInlineSM: 8, primaryShadow: "0 2px 6px rgba(0, 0, 0, 0.22)", defaultShadow: "none" },
       Dropdown: { fontSize: 12 },

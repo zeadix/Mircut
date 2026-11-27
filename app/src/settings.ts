@@ -1,11 +1,12 @@
 import { create } from "zustand";
+import { migrateTheme, type Theme as ThemeBase } from "./theme";
 
 /**
  * 应用设置(用户偏好;localStorage 持久化)。
  * 主题/语言入口也在此集中管理(设置弹窗与菜单共用)。
  */
 
-export type ThemeName = "dark" | "light" | "ocean" | "sepia" | "glass" | "cinema" | "platinum" | "aurora" | "filmlab";
+export type ThemeName = ThemeBase;
 export type Lang = "zh" | "en" | "ja" | "fr" | "de";
 
 export interface AppSettings {
@@ -27,6 +28,8 @@ export interface AppSettings {
   clipPreview: boolean;
   /** 自定义快捷键(动作 id -> 规范按键名;缺项回退 DEFAULT_SHORTCUTS)。 */
   shortcuts: Record<string, string>;
+  /** 毛玻璃效果(独立于主题,顶栏/弹窗/浮窗背景模糊)。 */
+  glass: boolean;
 }
 
 const KEY = "veditor-settings";
@@ -103,6 +106,7 @@ const DEFAULTS: AppSettings = {
   spaceHand: true,
   clipPreview: true,
   shortcuts: DEFAULT_SHORTCUTS,
+  glass: false,
 };
 
 function load(): AppSettings {
@@ -114,6 +118,8 @@ function load(): AppSettings {
       return {
         ...base,
         ...parsed,
+        // 旧九套主题名自动迁移到新三套(暗房/晨光/胶片)
+        theme: migrateTheme(parsed.theme),
         shortcuts: { ...DEFAULT_SHORTCUTS, ...(parsed.shortcuts ?? {}) },
       };
     }

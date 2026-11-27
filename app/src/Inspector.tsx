@@ -7,6 +7,7 @@ import NumInput from "./NumInput";
 import FontPicker from "./FontPicker";
 import PopupSelect from "./PopupSelect";
 import TransPreview from "./TransPreview";
+import { FilmSlate, MusicNotes, ImageSquare, TextAa } from "@phosphor-icons/react";
 
 /// 元素类型(属性面板按此拼装区块:通用段 + 各自专有段)。
 export type ClipKind = "video" | "audio" | "image" | "text";
@@ -77,6 +78,12 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
   const [lutPath, setLutPath] = useState("");
   // 入/出点数字编辑(秒)
   const [inSecs, setInSecs] = useState("0.00");
+  /// 属性面板标签页(视频/音频/速度/动画/调节;文字块单列无标签页)。
+  /// 切换选中片段时回到该类型的默认标签页。
+  const [inspTabRaw, setInspTab] = useState("");
+  useEffect(() => {
+    setInspTab("");
+  }, [clip?.id]);
   const [outSecs, setOutSecs] = useState("0.00");
   // 画中画(上层轨片段)
   const [pip, setPip] = useState({ scale: 0.35, x: 0.72, y: 0.72 });
@@ -384,6 +391,33 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
   const showKfSpeed = kind === "video" || kind === "audio";
   const showKfSpatial = kind === "video" || kind === "image"; // 不透明度/缩放/旋转/位移
 
+  // ===== 标签页定义(原型设计:按块类型分组,替代长列表;文字块单列) =====
+  const kindTabs: { id: string; label: string }[] =
+    kind === "video"
+      ? [
+          { id: "video", label: "视频" },
+          ...(audioTarget ? [{ id: "audio", label: "音频" }] : []),
+          { id: "speed", label: "速度" },
+          { id: "anim", label: "动画" },
+          { id: "grade", label: "调节" },
+        ]
+      : kind === "audio"
+        ? [] // 纯音频块:滤镜/预设/变速/音量同时操作,单列不拆页
+        : kind === "image"
+          ? [
+              { id: "video", label: "视频" },
+              { id: "anim", label: "动画" },
+              { id: "grade", label: "调节" },
+            ]
+          : [];
+  /// 当前生效标签页(state 不匹配类型时回退默认);"" = 无标签页(全部可见)
+  const curTab = kindTabs.some((t) => t.id === inspTabRaw) ? inspTabRaw : kindTabs[0]?.id ?? "";
+  const inTab = (id: string) => !curTab || curTab === id;
+  const kindZh = kind === "video" ? "视频" : kind === "audio" ? "音频" : kind === "image" ? "图片" : "文字";
+  const kindIcon =
+    kind === "video" ? <FilmSlate size={14} /> : kind === "audio" ? <MusicNotes size={14} /> : kind === "image" ? <ImageSquare size={14} /> : <TextAa size={14} />;
+  const trackName = doc.tracks.find((t) => t.id === clip.track_id)?.name ?? clip.track_id;
+
   async function applySpeed(v: string) {
     const s = parseFloat(v);
     if (Number.isFinite(s) && s > 0) {
@@ -511,28 +545,45 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
 
   return (
     <div style={{ padding: 12, fontSize: 12, display: "flex", flexDirection: "column", gap: 10 }}>
-      <div
-        style={{
-          margin: 0,
-          fontSize: 12,
-          display: "flex",
-          alignItems: "center",
-          gap: 6,
-          whiteSpace: "nowrap",
-          overflow: "hidden",
-        }}
-        title={`${clip.id} · ${doc.tracks.find((t) => t.id === clip.track_id)?.name ?? clip.track_id} · 起点 ${(clip.start / tps).toFixed(2)}s`}
-      >
-        <span style={{ fontWeight: 700 }}>{clip.id}</span>
-        <span style={{ color: "var(--text-dim)" }}>·</span>
-        <span style={{ color: "var(--text-dim)", overflow: "hidden", textOverflow: "ellipsis" }}>
-          {doc.tracks.find((t) => t.id === clip.track_id)?.name ?? clip.track_id}
+      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+        <span className="type-badge" title={kindZh}>
+          {kindIcon}
         </span>
-        <span style={{ color: "var(--text-dim)" }}>·</span>
-        <span style={{ color: "var(--text-dim)", flexShrink: 0 }}>起点 {(clip.start / tps).toFixed(2)}s</span>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div
+            style={{ fontWeight: 700, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+            title={`${clip.id} · ${trackName} · 起点 ${(clip.start / tps).toFixed(2)}s`}
+          >
+            {clip.text?.content?.slice(0, 24) || assetOf?.name?.split(/[\\/]/).pop() || clip.id}
+          </div>
+          <div style={{ fontSize: 11, color: "var(--text-dim)", fontVariantNumeric: "tabular-nums", marginTop: 1, display: "flex", alignItems: "center", gap: 4, whiteSpace: "nowrap", overflow: "hidden" }}>
+            <span>{clip.id}</span>
+            <span>·</span>
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{trackName}</span>
+            <span style={{ flexShrink: 0 }}>·</span>
+            <span style={{ flexShrink: 0 }}>{kindZh}</span>
+            <span style={{ flexShrink: 0 }}>·</span>
+            <span style={{ flexShrink: 0 }}>起点 {(clip.start / tps).toFixed(2)}s</span>
+          </div>
+        </div>
       </div>
+      {kindTabs.length > 0 && (
+        <div className="insp-tabs" role="tablist">
+          {kindTabs.map((t) => (
+            <button
+              key={t.id}
+              role="tab"
+              aria-selected={curTab === t.id}
+              className={`insp-tab${curTab === t.id ? " active" : ""}`}
+              onClick={() => setInspTab(t.id)}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      )}
 
-      {showVideoOnly && (
+      {inTab("video") && showVideoOnly && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>智能分割</legend>
         <button
@@ -553,7 +604,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showSpeedTrim && (
+      {inTab("video") && showSpeedTrim && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>截取范围(素材内,秒)</legend>
         <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -588,7 +639,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showSpeedTrim && (
+      {inTab("speed") && showSpeedTrim && (
       <label>
         变速:{" "}
         <NumInput
@@ -652,7 +703,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </>
       )}
 
-      {showSimpleAudio && audioTarget && (
+      {inTab("audio") && showSimpleAudio && audioTarget && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>音频(本块内)</legend>
         <label style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
@@ -715,7 +766,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showVideoOnly && (
+      {inTab("video") && showVideoOnly && (
       <>
       <button className="btn" onClick={() => api.detachAudio(clip.id).then(onRefresh)}>
         分离音频
@@ -739,7 +790,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </>
       )}
 
-      {(showVisual || showAudio) && (
+      {inTab("grade") && (showVisual || showAudio) && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>特效预设</legend>
         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
@@ -757,7 +808,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showAudio && (
+      {inTab("audio") && showAudio && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>音频滤镜</legend>
         {([
@@ -829,7 +880,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showVisual && (
+      {inTab("grade") && showVisual && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>LUT (.cube)</legend>
         <input
@@ -844,7 +895,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showVisual && (
+      {inTab("video") && showVisual && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>画中画(上层轨道片段)</legend>
         {([["scale", "大小", 0.05, 1.0], ["x", "横向位置", 0, 1], ["y", "纵向位置", 0, 1]] as const).map(
@@ -883,7 +934,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showVisual && (
+      {inTab("video") && showVisual && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>蒙版</legend>
         <label style={{ display: "block", marginBottom: 4 }}>
@@ -923,7 +974,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showVisual && (
+      {inTab("grade") && showVisual && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>调色</legend>
         <label style={{ display: "block", marginBottom: 6 }}>
@@ -973,7 +1024,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showVisual && (
+      {inTab("video") && showVisual && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>AI 人像抠像(RVM 视频时序)</legend>
         <div style={{ display: "flex", gap: 6, marginBottom: 4 }}>
@@ -1047,7 +1098,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showVisual && (
+      {inTab("video") && showVisual && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>智能抠像(绿幕/纯色背景)</legend>
         <button
@@ -1108,7 +1159,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showKeyframes && (
+      {inTab("anim") && showKeyframes && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>关键帧</legend>
         <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 4 }}>
@@ -1414,7 +1465,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
         </fieldset>
       )}
 
-      {showAnim && (
+      {inTab("anim") && showAnim && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>动画</legend>
         {([
@@ -1456,7 +1507,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
       </fieldset>
       )}
 
-      {showVideoOnly && (
+      {inTab("video") && showVideoOnly && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>转场(与右侧片段)</legend>
         {rightNeighbor ? (
