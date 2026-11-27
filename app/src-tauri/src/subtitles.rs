@@ -68,38 +68,43 @@ pub(crate) fn transcribe(path: String, state: State<'_, AppState>) -> Result<Asr
 /// 整条时间线混音导出为 16k mono wav(供语音识别;忽略变速/淡入淡出)。
 fn build_timeline_mixdown(state: &State<'_, AppState>) -> Result<PathBuf, String> {
     use std::process::Command;
-    let mut inner = state.inner.lock().unwrap();
-    inner.ensure();
-    let tb = inner.doc.timebase;
-    let tps = (tb.num / tb.den.max(1)) as f64;
-    // 收集全部含音频的片段(时间轴绝对位置)
-    let mut items: Vec<(String, i64, f64, f64)> = Vec::new(); // (path, start_ms, src_in, dur_secs)
-    for c in inner.doc.clips.iter() {
-        let Some(a) = inner.doc.asset(&c.asset.asset_id) else {
-            continue;
-        };
-        if !a.has_audio || a.path.contains("://") {
-            continue;
+    // 仅在收集片段信息时持锁;ffmpeg 等待(长素材可达分钟级)绝不持锁 ——
+    // 否则整条命令层(含 get_document)在等待期间全部冻结,窗口无响应。
+    let (items, out) = {
+        let mut inner = state.inner.lock().unwrap();
+        inner.ensure();
+        let tb = inner.doc.timebase;
+        let tps = (tb.num / tb.den.max(1)) as f64;
+        // 收集全部含音频的片段(时间轴绝对位置)
+        let mut items: Vec<(String, i64, f64, f64)> = Vec::new(); // (path, start_ms, src_in, dur_secs)
+        for c in inner.doc.clips.iter() {
+            let Some(a) = inner.doc.asset(&c.asset.asset_id) else {
+                continue;
+            };
+            if !a.has_audio || a.path.contains("://") {
+                continue;
+            }
+            let speed = if c.speed > 0.0 { c.speed } else { 1.0 };
+            let dur_secs = c.duration as f64 / tps / speed;
+            if dur_secs <= 0.02 {
+                continue;
+            }
+            let start_ms = ((c.start as f64 / tps) * 1000.0).round() as i64;
+            items.push((a.path.clone(), start_ms, c.asset.source_in as f64, dur_secs));
         }
-        let speed = if c.speed > 0.0 { c.speed } else { 1.0 };
-        let dur_secs = c.duration as f64 / tps / speed;
-        if dur_secs <= 0.02 {
-            continue;
+        if items.is_empty() {
+            return Err("时间线上没有含音频的片段".into());
         }
-        let start_ms = ((c.start as f64 / tps) * 1000.0).round() as i64;
-        items.push((a.path.clone(), start_ms, c.asset.source_in as f64, dur_secs));
-    }
-    if items.is_empty() {
-        return Err("时间线上没有含音频的片段".into());
-    }
-    let dir = std::env::temp_dir().join("veditor-asr");
-    let _ = std::fs::create_dir_all(&dir);
-    let out = dir.join("timeline-mix.wav");
-    let _ = std::fs::remove_file(&out);
+        let dir = std::env::temp_dir().join("veditor-asr");
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("timeline-mix.wav");
+        let _ = std::fs::remove_file(&out);
+        (items, out)
+    };
 
     // 单片段:直接裁剪该片段;多片段:多输入 adelay+amix 混音
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-v", "error"]);
+    cmd.args(["-y", "-v", "error", "-nostdin"]);
     let mut filters: Vec<String> = Vec::new();
     let mut mix: Vec<String> = Vec::new();
     if items.len() == 1 {

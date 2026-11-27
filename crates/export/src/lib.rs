@@ -2395,7 +2395,7 @@ pub fn run_export_tracked(
 ) -> Result<PathBuf> {
     let out_path = args.last().cloned().unwrap_or_default();
     let mut child = Command::new("ffmpeg")
-        .args(["-progress", "pipe:2", "-nostats"])
+        .args(["-progress", "pipe:2", "-nostats", "-nostdin"])
         .args(args)
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
@@ -2693,6 +2693,7 @@ mod tests {
             lane: Some(veditor_core::Lane::Video),
             fx: Default::default(),
             text: Some(veditor_core::TextClipData {
+                karaoke_color: None,
                 content: "标题".into(),
                 font_size: 64.0,
                 color: "#ffffff".into(),
@@ -2817,6 +2818,7 @@ mod tests {
                 fx
             },
             text: Some(veditor_core::TextClipData {
+                karaoke_color: None,
                 content: "标题A".into(),
                 font_size: 64.0,
                 color: "#ffffff".into(),

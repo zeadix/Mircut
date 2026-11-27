@@ -121,59 +121,116 @@ pub(crate) fn preview_asset_frame(path: String, secs: f64, fx: Option<PreviewFx>
         )
     };
     let vf = fx.filters();
+    let key = out_path.to_string_lossy().into_owned();
+    // 缓存命中:同帧重访(回看/重渲染/双预览面板)直接返回,不再 fork ffmpeg
+    if out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return SeekResult {
+            jpeg_path: Some(out_path.to_string_lossy().to_string()),
+            error: None,
+        };
+    }
+    // 在途去重:同一帧已被另一请求生成中 → 短暂等其产物落盘,避免双 ffmpeg 竞写同一文件
+    let claimed = frame_inflight_claim(&key, &out_path);
+    if claimed.is_none() {
+        return SeekResult {
+            jpeg_path: Some(out_path.to_string_lossy().to_string()),
+            error: None,
+        };
+    }
     let mut source = secs;
-    for _ in 0..4 {
-        let mut cmd = std::process::Command::new("ffmpeg");
-        cmd.args([
-            "-y",
-            "-ss",
-            &format!("{source:.3}"),
-            "-i",
-            &path,
-            "-frames:v",
-            "1",
-            "-vf",
-            &vf,
-        ]);
-        cmd.args(&out_args).arg(&out_path);
-        let out = cmd.output();
-        match out {
-            Ok(o)
-                if o.status.success()
-                    && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) =>
-            {
-                return SeekResult {
-                    jpeg_path: Some(out_path.to_string_lossy().to_string()),
-                    error: None,
-                };
-            }
-            Ok(o) => {
-                if source <= 0.0 {
+    let result = (|| {
+        for _ in 0..4 {
+            let mut cmd = std::process::Command::new("ffmpeg");
+            cmd.args([
+                "-y",
+                "-nostdin",
+                "-ss",
+                &format!("{source:.3}"),
+                "-i",
+                &path,
+                "-frames:v",
+                "1",
+                "-vf",
+                &vf,
+            ]);
+            cmd.args(&out_args).arg(&out_path);
+            let out = cmd.output();
+            match out {
+                Ok(o)
+                    if o.status.success()
+                        && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) =>
+                {
                     return SeekResult {
-                        jpeg_path: None,
-                        error: Some(format!(
-                            "取帧失败: {}",
-                            String::from_utf8_lossy(&o.stderr)
-                                .chars()
-                                .take(160)
-                                .collect::<String>()
-                        )),
+                        jpeg_path: Some(out_path.to_string_lossy().to_string()),
+                        error: None,
                     };
                 }
-                source = (source - 0.5).max(0.0);
-            }
-            Err(e) => {
-                return SeekResult {
-                    jpeg_path: None,
-                    error: Some(format!("启动 ffmpeg 失败: {e}")),
-                };
+                Ok(o) => {
+                    if source <= 0.0 {
+                        return SeekResult {
+                            jpeg_path: None,
+                            error: Some(format!(
+                                "取帧失败: {}",
+                                String::from_utf8_lossy(&o.stderr)
+                                    .chars()
+                                    .take(160)
+                                    .collect::<String>()
+                            )),
+                        };
+                    }
+                    source = (source - 0.5).max(0.0);
+                }
+                Err(e) => {
+                    return SeekResult {
+                        jpeg_path: None,
+                        error: Some(format!("启动 ffmpeg 失败: {e}")),
+                    };
+                }
             }
         }
+        SeekResult {
+            jpeg_path: None,
+            error: Some("取帧失败: 多次回退后仍无帧".into()),
+        }
+    })();
+    frame_inflight_release(&key);
+    result
+}
+
+/// 在途帧生成标记:返回 None = 命中他人产物(直接用);Some = 已认领(调用方负责 release)。
+fn frame_inflight_claim(key: &str, out_path: &std::path::Path) -> Option<()> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let set = INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    let started = std::time::Instant::now();
+    loop {
+        {
+            let mut s = set.lock().unwrap();
+            if s.insert(key.to_string()) {
+                return Some(());
+            }
+        }
+        // 已有人在生成:等它落盘(ffmpeg 单帧一般 <1s;上限 3s 防生成者卡死)
+        if out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            return None;
+        }
+        if started.elapsed() > std::time::Duration::from_millis(3000) {
+            // 超时接管:把原 key 换成自己的持有(set 不含也未插入 → insert 即认领)
+            let mut s = set.lock().unwrap();
+            s.insert(key.to_string());
+            return Some(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
     }
-    SeekResult {
-        jpeg_path: None,
-        error: Some("取帧失败: 多次回退后仍无帧".into()),
-    }
+}
+
+fn frame_inflight_release(key: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let set = INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    set.lock().unwrap().remove(key);
 }
 
 #[tauri::command(async)]
