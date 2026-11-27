@@ -176,7 +176,7 @@ const panelComponents: Record<string, () => ReactElement> = {
                 <Stop size={14} weight="fill" />
               </button>
               <TimecodeScrub
-                playhead={c.playhead}
+                playhead={useEditor((st) => st.playhead)}
                 tps={c.tps}
                 fps={c.fps}
                 onSeek={(t) => {
@@ -236,7 +236,8 @@ const panelComponents: Record<string, () => ReactElement> = {
           <Preview
             variant="canvas"
             spaceHeld={c.spaceHeld}
-            playheadTicks={c.playhead}
+            playheadTicks={useEditor((st) => st.playhead)}
+            playheadRef={c.playheadRef}
             fps={c.fps}
             playing={c.playing}
             renderMode={c.renderMode}
@@ -269,7 +270,7 @@ const panelComponents: Record<string, () => ReactElement> = {
     return (
       <div data-panel="scopes" style={{ height: "100%", overflowY: "auto" }}>
         <ErrorBoundary label="示波器面板">
-          <Scopes playheadTicks={c.playhead} playing={c.playing} />
+          <Scopes playheadTicks={useEditor((st) => st.playhead)} playing={c.playing} />
         </ErrorBoundary>
       </div>
     );
@@ -298,7 +299,8 @@ const panelComponents: Record<string, () => ReactElement> = {
           <Preview
             variant="player"
             spaceHeld={c.spaceHeld}
-            playheadTicks={c.playhead}
+            playheadTicks={useEditor((st) => st.playhead)}
+            playheadRef={c.playheadRef}
             fps={c.fps}
             playing={c.playing}
             renderMode={c.renderMode}
@@ -322,7 +324,9 @@ const panelComponents: Record<string, () => ReactElement> = {
         <ErrorBoundary label="时间轴">
           <Timeline
             doc={c.doc}
-            playheadTicks={c.playhead}
+            playheadTicks={useEditor((st) => st.playhead)}
+            playing={c.playing}
+            livePlayheadRef={c.playheadRef}
             onSeek={c.setPlayhead}
             onClipClick={c.onClipClick}
             onSelectMany={c.selectMany}
@@ -372,7 +376,7 @@ const panelComponents: Record<string, () => ReactElement> = {
             curveEditIds={c.curveEditIds}
             onCurveEditEnter={c.enterCurveEdit}
             onCurveEditDone={c.exitCurveEdit}
-            playhead={c.playhead}
+            playhead={useEditor((st) => st.playhead)}
             fps={c.fps}
             onRefresh={c.refresh}
             onBatchRemove={c.onBatchRemove}
@@ -406,7 +410,7 @@ const panelComponents: Record<string, () => ReactElement> = {
         <ErrorBoundary label="文字面板">
           <TextPanel
             doc={c.doc}
-            playheadTicks={c.playhead}
+            playheadTicks={useEditor((st) => st.playhead)}
             onSeek={c.setPlayhead}
             onRefresh={c.refresh}
           />
@@ -429,7 +433,7 @@ const panelComponents: Record<string, () => ReactElement> = {
     return (
       <div data-panel="packs" style={{ height: "100%", overflowY: "auto" }}>
         <ErrorBoundary label="素材包面板">
-          <PackPanel doc={c.doc} playheadTicks={c.playhead} onRefresh={c.refresh} onStatus={c.setStatus} />
+          <PackPanel doc={c.doc} playheadTicks={useEditor((st) => st.playhead)} onRefresh={c.refresh} onStatus={c.setStatus} />
         </ErrorBoundary>
       </div>
     );
@@ -542,10 +546,12 @@ const panelTitle = (id: string): string =>
                     ? t("panel.stickers")
                     : t("panel.packs");
 
-export default function App() {  /// 全局编辑器状态(store):doc/selected/playing/playhead/status。
+/// 全局编辑器状态(store):doc/selected/playing/playhead/status。
+export default function App() {
   const doc = useEditor((s) => s.doc);
   const selected = useEditor((s) => s.selected);
-  const playhead = useEditor((s) => s.playhead);
+  /// playhead 状态不再进 App:消费方经 useEditor 选择器各自订阅(整树 5Hz 提交的根治);
+  /// App 内只保留权威 playheadRef 与 setPlayhead。
   const playing = useEditor((s) => s.playing);
   const playSpeed = useEditor((s) => s.playSpeed);
   const status = useEditor((s) => s.status);
@@ -841,6 +847,8 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
     if (!playing || !doc) return;
     lastTsRef.current = performance.now();
     let acc = 0;
+    // 末尾自动暂停(原独立 effect 依赖 5Hz playhead 状态 → App 全树提交;移入泵内零渲染)
+    const endTick = doc.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0);
     const step = (ts: number) => {
       const dt = (ts - lastTsRef.current) / 1000;
       lastTsRef.current = ts;
@@ -848,6 +856,12 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
         0,
         playheadRef.current + Math.round(dt * fps * playSpeed)
       );
+      if (endTick > 0 && playheadRef.current >= endTick) {
+        setPlaying(false);
+        setPlaySpeed(1);
+        setPlayhead(endTick);
+        return;
+      }
       acc += dt;
       // 低频同步 state(5Hz):驱动 Preview/Scopes/时间码,不经每帧 React
       if (acc >= 0.2) {
@@ -860,15 +874,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
     return () => cancelAnimationFrame(rafRef.current);
   }, [playing, doc, fps, playSpeed]);
 
-  // 到达末尾自动暂停
-  useEffect(() => {
-    if (!playing || !doc) return;
-    const endTick = doc.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0);
-    if (endTick > 0 && playhead >= endTick) {
-      setPlaying(false);
-      setPlaySpeed(1);
-    }
-  }, [playhead, playing, doc]);
+
 
   /// 统一 refresh:store 节流版本(归一化在 store 内完成)。
   const refresh = refreshStore;
@@ -1935,7 +1941,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
   /// (MediaLibrary/RightPanel/各 memo Tab 由子组件 memo 拦截)。
   const panelValue = useMemo(
     () => ({
-      doc, thumbs, waveforms, playhead, selected, playing, playSpeed, playheadRef,
+      doc, thumbs, waveforms, selected, playing, playSpeed, playheadRef,
       renderMode, assetPreview, status, fps, dragKind, dragAssetId, alignEdges,
       setPlaying, setPlayhead, setPlaySpeed, setDragKind, setDragAssetId,
       setAssetPreview, setTcDraft, setStatus, selectMany, onClipClick, onClipAction,
@@ -1955,7 +1961,7 @@ export default function App() {  /// 全局编辑器状态(store):doc/selected/p
       progressMode, setProgressMode,
     }),
     [
-      doc, thumbs, waveforms, playhead, selected, playing, playSpeed, renderMode, curveEditIds,
+      doc, thumbs, waveforms, selected, playing, playSpeed, renderMode, curveEditIds,
       assetPreview, status, fps, dragKind, dragAssetId, alignEdges, tcDraft,
       autoSelect, editMode, snapOn, doc?.timebase,
       setPlayhead, clearAssetPreview, onImportFiles, onPickFolder, addToTimeline,

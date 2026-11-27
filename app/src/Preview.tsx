@@ -4,11 +4,17 @@ import type { ChromaKey, Clip, ClipAnimKind, ColorGrade, Document, FxRect, LutAp
 import { sourceSecsAt, valueAt } from "./anim";
 import { Crosshair, FrameCorners, Magnet, ChartLine } from "@phosphor-icons/react";
 
+/// 跨实例共享的层帧在途/最近结果:画布与播放器两个 Preview 同时挂载,
+/// 同 (path|fx, 桶) 只发一次 invoke,双方共用同一结果(此前重复取帧 ×2)。
+const sharedFrameFetches = new Map<string, Promise<string | null>>();
+
 /// 转场类型(types.ts 未单独导出,从 Transition 派生)。
 type TransitionKind = Transition["kind"];
 
 interface Props {
   playheadTicks: number;
+  /// 实时播放头(App 权威 ref):播放中帧泵逐 tick 直读,不经 5Hz 状态。
+  playheadRef?: { current: number };
   /// 按住空格(手型)拖拽平移。
   spaceHeld?: boolean;
   /// 面板形态:canvas = 视频画布(编辑交互);player = 预览(纯播放器,
@@ -276,6 +282,7 @@ function PreviewInner({
   onToggleSnap,
   onSetProgressMode,
   playheadTicks,
+  playheadRef: livePlayheadRef,
   fps,
   playing,
   renderMode,
@@ -547,9 +554,10 @@ const [url, setUrl] = useState<string | null>(null);
   );
 
   /// 当前时刻的可见层(自下而上 = DOM 顺序,后画遮前画)。
-  const layers: Layer[] = useMemo(() => {
+  /// 提取为纯函数:渲染层(5Hz 状态)与播放帧泵(实时 ref)共用同一实现。
+  const computeLayers = useCallback(
+    (t: number): Layer[] => {
     if (!doc) return [];
-    const t = playheadTicks;
     // File 轨按元素类型合成开关:关闭的类型不进预览
     // (视频 video_on/图片 image_on/文字 text_on;与导出门控同语义)
     const visible = doc.tracks.filter(
@@ -598,7 +606,10 @@ const [url, setUrl] = useState<string | null>(null);
       }
     }
     return out;
-  }, [doc, playheadTicks, buildLayer]);
+    },
+    [doc, buildLayer]
+  );
+  const layers: Layer[] = useMemo(() => computeLayers(playheadTicks), [computeLayers, playheadTicks]);
 
   /// 播放头所在层(选中层显示变换框)。
   /// 唯一选中才显示变换框/参与 rect 提交。
@@ -613,13 +624,13 @@ const [url, setUrl] = useState<string | null>(null);
   /// - generation 过期丢弃:新请求到达后旧结果不再 setState,也不阻塞新帧
   /// - 播放中每层预取前方 3 桶填缓存,当前帧几乎总命中 → 消除冻结感
   const bucketRate = playing ? 10 : 20;
-  const layersKey = layers.map((l) => `${l.clipId}:${Math.round(l.secs * bucketRate)}`).join("|");
-  const layerFetchRef = useRef("");
+  /// playing/bucketRate 经 ref 读(泵 effect 依赖稳定,播放/暂停切换不再重建 →
+  /// 在途帧不被 cleanup 的 generation 自增杀掉;scrub 中丢帧 bug 同根源)
+  const playStateRef = useRef({ playing, bucketRate });
+  playStateRef.current = { playing, bucketRate };
   const fetchGenRef = useRef(0);
   useEffect(() => {
     if (assetPreview) return; // 素材直读模式不走层
-    if (layersKey === layerFetchRef.current) return;
-    layerFetchRef.current = layersKey;
     const gen = ++fetchGenRef.current;
     const fetchOne = async (
       l: Layer,
@@ -636,13 +647,24 @@ const [url, setUrl] = useState<string | null>(null);
       } else {
         try {
           // fx(抠像/调色/LUT)烧进帧;抠像输出 PNG 保留 alpha,前端层叠即所见
-          const r: SeekResp = await invoke("preview_asset_frame", {
-            path: l.path,
-            secs,
-            fx: l.fx,
-          });
-          if (r.jpeg_path) {
-            const url = frameUrl(r.jpeg_path);
+          // 跨实例共享:另一 Preview 实例已请求同帧则直接复用其结果
+          const sharedKey = `${l.path}|${l.fxSig}|${bucket}`;
+          let shared = sharedFrameFetches.get(sharedKey);
+          if (!shared) {
+            shared = invoke<SeekResp>("preview_asset_frame", { path: l.path, secs, fx: l.fx })
+              .then((r: SeekResp) => {
+                sharedFrameFetches.delete(sharedKey);
+                return r.jpeg_path ?? null;
+              })
+              .catch(() => {
+                sharedFrameFetches.delete(sharedKey);
+                return null;
+              });
+            sharedFrameFetches.set(sharedKey, shared);
+          }
+          const jpegPath = await shared;
+          if (jpegPath) {
+            const url = frameUrl(jpegPath);
             // 缓存写入无条件执行(与时间无关;过期请求的帧在未来仍可复用)
             putFrame(key, bucket, url);
             if (fetchGenRef.current !== gen) return; // 过期:仅跳过显示更新
@@ -658,17 +680,17 @@ const [url, setUrl] = useState<string | null>(null);
         masks[l.clipId] = frameUrl(`${l.mattingDir}/rvm_${String(frameNo).padStart(5, "0")}.png`);
       }
     };
-    (async () => {
+    const doFetch = async (ls: Layer[]) => {
       const next: Record<string, string> = {};
       const masks: Record<string, string> = {};
-      await Promise.all(layers.map((l) => fetchOne(l, next, masks)));
+      await Promise.all(ls.map((l) => fetchOne(l, next, masks)));
       if (fetchGenRef.current !== gen) return;
       setLayerUrls(next);
       setMaskUrls(masks);
       // 播放预取:前方 3 桶提前解码入缓存(fire-and-forget;缓存写入永不过期)
-      if (playing) {
-        const step = 1 / bucketRate;
-        for (const l of layers) {
+      if (playStateRef.current.playing) {
+        const step = 1 / playStateRef.current.bucketRate;
+        for (const l of ls) {
           if (l.path.startsWith("text://")) continue;
           for (let i = 1; i <= 3; i++) {
             const ahead = l.secs + step * i;
@@ -682,12 +704,39 @@ const [url, setUrl] = useState<string | null>(null);
           }
         }
       }
-    })();
+    };
+    // 泵:每 tick 直读实时播放头(ref)→ 就地计算可见层 → 桶键变化才取帧。
+    // 播放中不再依赖 5Hz 状态(帧率 = bucketRate);暂停时轻轮询跟随 seek。
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let inFlight = false;
+    let lastKey = "";
+    const tick = () => {
+      timer = null;
+      if (stopped) return;
+      const liveT = livePlayheadRef ? livePlayheadRef.current : latest.current.t;
+      latest.current.t = liveT;
+      const live = computeLayers(liveT);
+      const key = live.map((l) => `${l.clipId}:${Math.round(l.secs * playStateRef.current.bucketRate)}`).join("|");
+      if (key !== lastKey && !inFlight) {
+        lastKey = key;
+        inFlight = true;
+        void doFetch(live).finally(() => {
+          inFlight = false;
+        });
+      }
+      const wait = playStateRef.current.playing
+        ? Math.round(1000 / playStateRef.current.bucketRate)
+        : 50;
+      timer = setTimeout(tick, wait);
+    };
+    tick();
     return () => {
-      // 旧 effect 卸载即失效(cancellation 由 generation 检查承担)
+      stopped = true;
+      if (timer) clearTimeout(timer);
       fetchGenRef.current++;
     };
-  }, [layersKey, layers, assetPreview, playing]);
+  }, [assetPreview, computeLayers, livePlayheadRef]);
 
   // 单帧模式(素材预览;合成模式一律走 stage 层)
   useEffect(() => {

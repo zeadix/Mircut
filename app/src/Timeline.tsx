@@ -10,6 +10,10 @@ import { Lock, LockOpen, Eye, EyeSlash, Image as ImageIcon, SpeakerHigh, Speaker
 interface Props {
   doc: Document;
   playheadTicks: number;
+  /// 播放中(启用播放头 rAF 泵:直驱 DOM/自动跟随,不经 5Hz 状态)。
+  playing?: boolean;
+  /// App 权威实时播放头(泵的数据源;缺省回退 playheadTicks)。
+  livePlayheadRef?: { current: number };
   onSeek: (ticks: number) => void;
   /// plain=单选;additive(Shift/Ctrl)=切换增减。
   onClipClick: (clipId: string, additive: boolean) => void;
@@ -332,6 +336,8 @@ function drawFxChips(
 function TimelineInner({
   doc,
   playheadTicks,
+  playing,
+  livePlayheadRef,
   onSeek,
   onClipClick,
   onSelectMany,
@@ -947,6 +953,38 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
     () => Math.max(doc.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0)),
     [doc.clips]
   );
+
+  /// 播放期 rAF 泵:播放头 DOM 与自动跟随滚动每帧直驱(数据源 = App 权威 ref)。
+  /// 不经 5Hz 状态:播放头 60fps 平滑;seek/暂停仍走上方渲染路径(状态变更)。
+  const autoFollowRef = useRef(autoFollow);
+  autoFollowRef.current = autoFollow;
+  useEffect(() => {
+    if (!playing || !livePlayheadRef) return;
+    let raf = 0;
+    const tick = () => {
+      playheadRef.current = livePlayheadRef.current;
+      const el = playheadElRef.current;
+      const wrap = wrapRef.current;
+      if (el) {
+        el.style.transform = `translateX(${playheadRef.current * pxPerTick - (wrap?.scrollLeft ?? 0)}px)`;
+      }
+      if (wrap && autoFollowRef.current) {
+        const contentPx = contentEndTick * pxPerTick;
+        const viewW = wrap.clientWidth;
+        if (contentPx > viewW) {
+          const target = Math.min(
+            Math.max(0, playheadRef.current * pxPerTick - viewW / 2),
+            contentPx - viewW
+          );
+          if (Math.abs(wrap.scrollLeft - target) > 1) wrap.scrollLeft = target;
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, livePlayheadRef, pxPerTick, contentEndTick]);
+
   const contentW = useMemo(
     () => {
       // 拖拽虚影范围也计入,避免向右拖出内容末尾时虚影被 canvas 裁掉
