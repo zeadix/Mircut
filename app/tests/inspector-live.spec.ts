@@ -17,6 +17,7 @@ test("变速键入即时生效(无需失焦)", async ({ page }) => {
   await page.waitForTimeout(300);
 
   const rightAside = page.locator("aside").last();
+  await rightAside.getByRole("tab", { name: "速度" }).click(); // 变速在「速度」标签页
   const speedInput = rightAside.locator("label:has-text('变速:') input");
   await expect(speedInput).toBeVisible();
   // fill 触发 onChange(防抖 250ms),不 blur
@@ -56,6 +57,7 @@ test("音量:按住输入框拖拽调值(scrub)", async ({ page }) => {
   await page.waitForTimeout(300);
 
   const rightAside = page.locator("aside").last();
+  await rightAside.getByRole("tab", { name: "音频" }).click(); // 音量在「音频」标签页
   const volInput = rightAside.locator("label:has-text('音量:') input");
   await expect(volInput).toBeVisible();
   const box = await volInput.boundingBox();

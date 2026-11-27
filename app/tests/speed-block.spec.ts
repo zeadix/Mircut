@@ -20,6 +20,7 @@ test("改变速 2x:块尾同步缩至一半时长", async ({ page }) => {
   const cb = await canvas.boundingBox();
   await page.mouse.click(cb!.x + 20, cb!.y + 20);
   const rightAside = page.locator("aside").last();
+  await rightAside.getByRole("tab", { name: "速度" }).click(); // 变速在「速度」标签页
   await expect(rightAside.locator("input[title^='静态变速倍率']")).toBeVisible();
 
   // 变速 1 → 2:失焦生效,块长 90 → 45

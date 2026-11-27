@@ -18,6 +18,7 @@ async function setupKeyframes(page: import("@playwright/test").Page) {
   await page.keyboard.press("Home");
 
   const rightAside = page.locator("aside").last();
+  await rightAside.getByRole("tab", { name: "动画" }).click(); // 关键帧在「动画」标签页
   // 两帧:播放头 0 与片段末尾(End = 3s)
   await rightAside.getByRole("button", { name: "+ 缩放帧" }).click();
   await page.keyboard.press("End");
@@ -31,7 +32,7 @@ test("关键帧:竖线拖拽改变时间(6px 触发区)", async ({ page }) => {
   const aside = await setupKeyframes(page);
   await expect(aside.locator("text=/^0\\.00s$/")).toBeVisible();
 
-  const svg = aside.locator("svg").first();
+  const svg = aside.locator("fieldset").filter({ hasText: "关键帧" }).locator("svg").first();
   const sb = await svg.boundingBox();
   // 首帧竖线在 x=0%;触发区 6px(中心 ±3px),从竖线处向右拖 48px
   await page.mouse.move(sb!.x + 2, sb!.y + sb!.height / 2);

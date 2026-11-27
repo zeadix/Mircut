@@ -89,6 +89,11 @@ test("块移动:中心点插入 + 右侧推挤 + 空隙直落", async ({ page })
 
   // ===== 2. 拖 A 到 x=120(t=240,扣偏移 → 196,磁吸择近吸附整秒 210 而非 180):
   // A[210,300) 压住 C → C 推到 A 末端 300;B 在左侧不动 =====
+  // mock 现在会真实应用编辑;重载重置种子文档,再跑下一段
+  await page.reload();
+  await page.locator(".asset-card").first().waitFor({ timeout: 10000 });
+  await page.keyboard.press("m");
+  await page.waitForTimeout(600);
   await clearCalls();
   // A 已在 150(mock 不改状态,仍按初始文档判定;重新从 A 原位拖)
   await page.mouse.move(box!.x + 22, box!.y + 50);

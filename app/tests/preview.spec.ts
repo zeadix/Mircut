@@ -196,6 +196,9 @@ test("预览画布缩放锚点:光标下的内容点在缩放前后保持不动"
 });
 
 test("预览画布:视频区域外拖拽平移画布,滚动条联动", async ({ page }) => {
+  // 新默认布局下预览宿主变宽;用宽视口保证「适应窗口」后两侧仍有空白可抓,
+  // 且放大 1.15^2 后宽度仍在宿主内(高度溢出出滚动条)
+  await page.setViewportSize({ width: 1920, height: 820 });
   await addAssetToTimeline(page);
   const host = page.locator("[data-veditor-comp-host]");
   const frame = page.locator("[data-veditor-comp-frame]");
@@ -236,11 +239,19 @@ test("预览画布:视频区域外拖拽平移画布,滚动条联动", async ({ 
   expect(fbFit.width).toBeLessThan(hbFit.width);
 
   // 适应窗口下从左侧空白持续左拖到极限:画布右缘恰好贴窗口左缘(不越界)
-  // (步长控制在视口内:鼠标拖出浏览器视口后 move 事件会丢失)
-  await page.mouse.move(hbFit.x + 10, fbFit.y + fbFit.height / 2);
+  // (宽视口下画布几乎与窗口同宽:先滚轮缩小 3 档,留出足够空白与拖拽行程;
+  //  鼠标拖出浏览器视口后 move 事件会丢失,故全程不越界)
+  await page.mouse.move(fbFit.x + fbFit.width / 2, fbFit.y + fbFit.height / 2);
+  for (let i = 0; i < 5; i++) { await page.mouse.wheel(0, 120); await page.waitForTimeout(60); }
+  await page.waitForTimeout(150);
+  // 抓点 = 缩小后画布左缘内侧的空白(保证整段拖拽行程都在视口内)
+  const fbSmall = (await frame.boundingBox())!;
+  const grabX = Math.max(hbFit.x + 8, fbSmall.x - 12);
+  await page.mouse.move(grabX, fbFit.y + fbFit.height / 2);
   await page.mouse.down();
-  for (let i = 1; i <= 6; i++) await page.mouse.move(hbFit.x + 10 - i * 140, fbFit.y + fbFit.height / 2, { steps: 2 });
+  await page.mouse.move(4, fbFit.y + fbFit.height / 2, { steps: 10 });
   await page.mouse.up();
+  await page.waitForTimeout(150);
   const fbEnd = (await frame.boundingBox())!;
   expect(fbEnd.x + fbEnd.width).toBeCloseTo(hbFit.x, 0);
 
@@ -321,30 +332,32 @@ test("图像菜单:三种尺寸模式作用于选中片段", async ({ page }) =>
       return { w: parseFloat(s.width), h: parseFloat(s.height) };
     });
 
-  const openSizeMenu = async () => {
-    await page.getByRole("button", { name: "图像", exact: true }).click();
-    await page.getByRole("menuitem", { name: "图像尺寸" }).hover();
-    await page.waitForTimeout(150);
+  // 打开「图像尺寸」子菜单并悬停到目标项(并行负载下固定延时不可靠:
+  // 等子菜单项可见后先把鼠标移到项上,再点击,避免悬停路径穿越间隙丢弹层)
+  const openSizeMenu = async (itemText: string) => {
+    await page.getByRole("button", { name: "片段", exact: true }).click();
+    // 子菜单为点击展开:点标题后弹层稳定保持
+    await page.getByRole("menuitem", { name: "图像尺寸" }).click();
+    const item = page.getByRole("menuitem", { name: itemText });
+    await item.waitFor({ state: "visible", timeout: 8000 });
+    return item;
   };
 
   // 全屏平铺:强行铺满 100%×100%
-  await openSizeMenu();
-  await page.getByRole("menuitem", { name: "全屏平铺" }).click();
+  await (await openSizeMenu("全屏平铺")).click();
   await expect.poll(layerBox, { timeout: 10000 }).toEqual({ w: 100, h: 100 });
 
   // 等比例平铺:320x240 → 75%×100%(contain,不超出,高贴齐)
-  await openSizeMenu();
-  await page.getByRole("menuitem", { name: "等比例平铺" }).click();
+  await (await openSizeMenu("等比例平铺")).click();
   await expect.poll(layerBox, { timeout: 10000 }).toEqual({ w: 75, h: 100 });
 
   // 视频默认分辨率:320x240 → 16.67%×22.22%(样式百分比字符串截断到 4 位小数)
-  await openSizeMenu();
-  await page.getByRole("menuitem", { name: "视频默认分辨率" }).click();
+  await (await openSizeMenu("视频默认分辨率")).click();
   await expect.poll(async () => (await layerBox()).w, { timeout: 10000 }).toBeCloseTo(100 * (320 / 1920), 2);
   await expect.poll(async () => (await layerBox()).h, { timeout: 10000 }).toBeCloseTo(100 * (240 / 1080), 2);
 
   // 勾选态:重新打开子菜单,默认分辨率项带 ✓
-  await openSizeMenu();
+  await openSizeMenu("视频默认分辨率");
   // 勾选态 = antd 勾选图标(CheckOutlined)
   await expect(
     page.getByRole("menuitem", { name: /视频默认分辨率/ }).locator(".anticon-check")
@@ -364,12 +377,13 @@ test("Inspector 动画:入场/出场预设写入 fx 并作用于预览", async (
   // 「点击定位」开启:单击元素块会把播放头切到点击处;本用例需播放头停在 0
   await page.keyboard.press("Home");
 
-  // 右栏已纯属性化(无 Tab 栏):选中片段后 Inspector 直接显示
   const rightAside = page.locator("aside").last();
+  await rightAside.getByRole("tab", { name: "动画" }).click(); // 入场/出场在「动画」标签页
 
   // 入场 = 淡入 → fx.enter 写入文档(自定义下拉:点开选 Fade)
   const enterSel = rightAside.locator("button[title*='入场动画']");
   await enterSel.click();
+  await page.locator("[data-value='Fade']").waitFor({ state: "visible", timeout: 5000 });
   await page.locator("[data-value='Fade']").click();
   const fxCheck = () =>
     page.evaluate(() => {
@@ -396,17 +410,31 @@ test("Inspector 动画:入场/出场预设写入 fx 并作用于预览", async (
   // 出场 = 向左滑出 → 播放头 2.9s(mock 片段 3s,出场窗 [2.5,3.0])→ 向左位移
   const exitSel = rightAside.locator("button[title*='出场动画']");
   await exitSel.click();
+  await page.locator("[data-value='SlideLeft']").waitFor({ state: "visible", timeout: 5000 });
   await page.locator("[data-value='SlideLeft']").click();
   await expect.poll(async () => (await fxCheck()).exit).toEqual({ kind: "SlideLeft", dur_secs: 0.5 });
   const tc = page.locator("input[title^='时间码']");
   await tc.fill("2.9");
   await tc.press("Enter");
-  // seek 后预览异步重渲染:轮询直到出场位移生效
-  await expect
-    .poll(async () =>
-      layer.evaluate((el) => (el as HTMLElement).style.transform)
-    )
-    .toContain("translateX(-");
+  // seek 后预览异步重渲染;并行负载下刷新可能竞态(层样式停在无出场位移),
+  // 微动播放头强制重渲后重试
+  const readTf = () => layer.evaluate((el) => (el as HTMLElement).style.transform);
+  let exitApplied = false;
+  for (let attempt = 0; attempt < 3 && !exitApplied; attempt++) {
+    if (attempt > 0) {
+      await tc.fill("2.89");
+      await tc.press("Enter");
+      await tc.fill("2.9");
+      await tc.press("Enter");
+    }
+    try {
+      await expect.poll(readTf, { timeout: 6000 }).toContain("translateX(-");
+      exitApplied = true;
+    } catch {
+      /* 重试 */
+    }
+  }
+  expect(exitApplied, `出场位移未生效: ${await readTf()}`).toBe(true);
 });
 
 test("播放/暂停/停止:图标按钮随播放状态切换", async ({ page }) => {

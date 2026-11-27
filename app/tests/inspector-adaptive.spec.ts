@@ -107,9 +107,11 @@ test("视频块:音量重定向到配对音频块", async ({ page }) => {
 
   await selectFirstBlock(page);
   const aside = rightAside(page);
-  // 视频块:全套画面区 + 简单音频区(音量/静音/淡入淡出/时差)
+  // 视频块:分页断言(视频页 → 调节页 → 音频页)
   await expect(aside.locator("legend").filter({ hasText: "智能分割" })).toBeVisible();
+  await aside.getByRole("tab", { name: "调节" }).click();
   await expect(aside.locator("legend").filter({ hasText: "调色" })).toBeVisible();
+  await aside.getByRole("tab", { name: "音频" }).click();
   await expect(aside.getByText("音量:")).toBeVisible();
   await expect(aside.locator("legend").filter({ hasText: "音频(本块内)" })).toBeVisible();
   await expect(aside.getByText("静音本块音频")).toBeVisible();
@@ -160,7 +162,8 @@ test("图片定格块:隐藏变速/音量,保留画面专属", async ({ page }) 
   await expect(aside.getByText("音量:")).toHaveCount(0);
   await expect(aside.locator("legend").filter({ hasText: "智能分割" })).toHaveCount(0);
   await expect(aside.locator("legend").filter({ hasText: "截取范围" })).toHaveCount(0);
-  // 画面专属保留
+  // 画面专属保留(调色/LUT 在「调节」页)
+  await aside.getByRole("tab", { name: "调节" }).click();
   await expect(aside.locator("legend").filter({ hasText: "调色" })).toBeVisible();
   await expect(aside.locator("legend").filter({ hasText: "LUT (.cube)" })).toBeVisible();
 });

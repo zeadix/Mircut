@@ -64,9 +64,9 @@ test("文件轨:音频包络编辑 + 音频区拖拽整体移动", async ({ page
       let n = 0;
       for (let i = 0; i < img.data.length; i += 4) {
         const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
-        // 包络线深红(190,40,70),1px 抗锯齿混浅绿底后 g≈110-140:
-        // 判据 = 红主导且压过绿(与波形蓝/渐变绿区分)
-        if (r > 150 && r > g + 40 && b < 170) n++;
+        // 包络线琥珀(clipEnv)叠浅绿底,1.5px 抗锯齿混色后 ≈ (130,150,90):
+        // 判据 = 明显偏红(红通道远高于波形青绿),且蓝通道低
+        if (r > 100 && b < 160 && r > b + 20) n++;
       }
       return n;
     });
@@ -76,11 +76,11 @@ test("文件轨:音频包络编辑 + 音频区拖拽整体移动", async ({ page
   const wavePixels = await page.evaluate(() => {
     const canvas = document.querySelector('[data-veditor-drop="timeline"] canvas') as HTMLCanvasElement;
     const ctx = canvas.getContext("2d")!;
-    const img = ctx.getImageData(10, 34, 30, 50);
+    const img = ctx.getImageData(6, 26, 40, 92);
     let n = 0;
     for (let i = 0; i < img.data.length; i += 4) {
       const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
-      if (b > 180 && b > g && b > r) n++; // 波形蓝主导(浅色渐变底上抗锯齿混色)
+      if (g > 150 && g > r + 30 && g >= b) n++; // 波形青绿主导(--clip-wave 57,201,154)
     }
     return n;
   });
@@ -430,6 +430,11 @@ test("回归:左缘向左拖=向左修剪(非移动);右缘同理", async ({ pag
   }
 
   // 正中边缘抓取:x=45px(恰在 B 左缘线上)向左拖 → 仍是修剪
+  // mock 现在会真实应用编辑;重载重置种子文档,再跑下一段
+  await page.reload();
+  await page.locator(".asset-card").first().waitFor({ timeout: 10000 });
+  await page.keyboard.press("m");
+  await page.waitForTimeout(600);
   await page.evaluate(() => {
     (window as unknown as { __calls?: unknown[] }).__calls!.length = 0;
   });
@@ -449,6 +454,11 @@ test("回归:左缘向左拖=向左修剪(非移动);右缘同理", async ({ pag
   }
 
   // 块外贴边抓取:x=43px(B 左缘外 2px)向左拖 → 仍是修剪(不落空成框选)
+  // mock 现在会真实应用编辑;重载重置种子文档,再跑下一段
+  await page.reload();
+  await page.locator(".asset-card").first().waitFor({ timeout: 10000 });
+  await page.keyboard.press("m");
+  await page.waitForTimeout(600);
   await page.evaluate(() => {
     (window as unknown as { __calls?: unknown[] }).__calls!.length = 0;
   });

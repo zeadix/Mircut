@@ -31,6 +31,7 @@ test("视频块:音频时差即时写入 + 高级音频隐藏", async ({ page })
   await page.mouse.click(cb!.x + 20, cb!.y + 60);
   await page.waitForTimeout(300);
   const aside = page.locator("aside").last();
+  await aside.getByRole("tab", { name: "音频" }).click(); // 音频时差在「音频」标签页
 
   // 时差填 0.5(即时提交,无需失焦)
   const offsetInput = aside.locator("label:has-text('音频时差') input");

@@ -49,7 +49,7 @@ test("小尺寸文字块:可选中、可拖拽移动", async ({ page }) => {
   await page.waitForTimeout(400);
   const aside = page.locator("aside").last();
   // 信息行(ID · 轨道名 · 起始位置)首项即元素 ID
-  await expect(aside.getByText("smallTxt", { exact: true })).toBeVisible({ timeout: 3000 });
+  await expect(aside.locator('[title*="smallTxt"]')).toBeVisible({ timeout: 3000 });
 
   // 拖拽:按住块中心移动 → rect.x 变化(提交 set_clip_fx)
   await page.mouse.move(fb!.x + fb!.width / 2, fb!.y + fb!.height / 2);

@@ -38,6 +38,7 @@ test("GIF 动画:上轨为视频语义块,属性面板可调播放速率", async
   await page.mouse.click(cb.x + 100, cb.y + 110);
   await page.waitForTimeout(300);
   const rightAside = page.locator("aside").last();
+  await rightAside.getByRole("tab", { name: "速度" }).click(); // 变速在「速度」标签页
   const speedInput = rightAside.locator("input[title*='静态变速倍率']");
   await expect(speedInput).toBeVisible({ timeout: 5000 });
 

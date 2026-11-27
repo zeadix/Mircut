@@ -35,7 +35,7 @@ test("图层:命名/类型开关/ID 前缀/信息行", async ({ page }) => {
 
   // 4. 新建文字块 → ID 前缀 t(mock 计数器)
   await page.getByRole("button", { name: "视图", exact: true }).click();
-  await page.locator("header").getByRole("menuitem", { name: /文字$/ }).click();
+  await page.getByRole("menuitem", { name: /文字$/ }).click();
   await page.locator('[data-panel="text"]').getByRole("button", { name: "+ 在播放头新建文字" }).click();
   await expect
     .poll(
@@ -50,7 +50,7 @@ test("图层:命名/类型开关/ID 前缀/信息行", async ({ page }) => {
 
   // 关闭文字面板浮动窗(浮窗无关闭按钮,经窗口菜单 toggle),避免遮挡后续操作
   await page.getByRole("button", { name: "视图", exact: true }).click();
-  await page.locator("header").getByRole("menuitem", { name: /文字$/ }).click();
+  await page.getByRole("menuitem", { name: /文字$/ }).click();
   await expect(page.locator('[data-panel="text"]')).toBeHidden();
 
   // 5. 新建视频块(双击素材)→ 视频 v / 音频 a 前缀
@@ -77,7 +77,7 @@ test("图层:命名/类型开关/ID 前缀/信息行", async ({ page }) => {
   await page.waitForTimeout(400);
   const aside = page.locator("aside").last();
   // 信息行 = ID(类型前缀)· 轨道名 · 起点(轨名随落点轨而定,断言结构而非具体名)
-  await expect(aside.getByText(/^起点 \d+\.\d+s$/)).toBeVisible();
+  await expect(aside.getByText(/起点 \d+\.\d+s/)).toBeVisible();
   await expect(aside.getByText(/^(?:v|a|t|img)\d+$/, { exact: true }).first()).toBeVisible({ timeout: 5000 });
 });
 

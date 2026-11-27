@@ -9,9 +9,9 @@ test("检查更新:弹窗显示当前版本,错误不崩溃", async ({ page }) =
   await page.goto("/");
   await expect(page.locator(".asset-card").first()).toBeVisible();
 
-  await page.getByRole("button", { name: "项目", exact: true }).click();
+  await page.getByRole("button", { name: "文件", exact: true }).click();
   await page.getByRole("menuitem", { name: "检查更新" }).click();
-  const modal = page.locator(".ant-modal").filter({ hasText: "检查更新" });
+  const modal = page.locator(".ant-modal").filter({ hasText: "软件更新" });
   await expect(modal).toBeVisible({ timeout: 5000 });
   await expect(modal.getByText("当前版本")).toBeVisible();
 });

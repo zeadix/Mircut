@@ -11,7 +11,7 @@ test("媒体库:排列按钮组四形态切换,列表行显示文件大小", asy
   await page.goto("/");
   await expect(page.locator(".asset-card").first()).toBeVisible();
 
-  const segButtons = page.locator(".seg-btn");
+  const segButtons = page.locator('[title="内容排列方式"] .seg-btn');
   await expect(segButtons).toHaveCount(4);
 
   // 列表形态:行含文件名与大小(mock:15MB 视频 / 4MB 音频 / 512KB 图片)
@@ -36,5 +36,5 @@ test("媒体库:排列按钮组四形态切换,列表行显示文件大小", asy
   await page.locator(".seg-btn[title*='文件名列表']").click();
   await page.reload();
   await expect(page.locator(".media-list-row").first()).toBeVisible();
-  await expect(page.locator(".seg-btn.on")).toHaveAttribute("title", /文件名列表/);
+  await expect(page.locator('[title="内容排列方式"] .seg-btn.on')).toHaveAttribute("title", /文件名列表/);
 });
