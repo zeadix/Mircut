@@ -105,3 +105,18 @@ pub(crate) fn env_has(bin: &str) -> bool {
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
+
+/// 读取文本文件(布局方案导入等通用场景)。
+#[tauri::command]
+pub(crate) fn read_text_file(path: String) -> Result<String, String> {
+    std::fs::read_to_string(&path).map_err(|e| format!("读取失败: {e}"))
+}
+
+/// 写文本文件(布局方案导出等通用场景;自动创建父目录)。
+#[tauri::command]
+pub(crate) fn write_text_file(path: String, content: String) -> Result<(), String> {
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&path, content).map_err(|e| format!("写入失败: {e}"))
+}

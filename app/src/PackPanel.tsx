@@ -25,6 +25,10 @@ const KIND_LABEL: Record<string, string> = {
 function PackPanelInner({ doc, playheadTicks, onRefresh, onStatus }: Props) {
   const [packs, setPacks] = useState<api.PackInfo[]>([]);
   const [openId, setOpenId] = useState<string | null>(null);
+  /// 官方资源包更新(独立于软件更新的 packs.json 通道)。
+  const [packUpd, setPackUpd] = useState<api.PackUpdateReport | null>(null);
+  const [packChecking, setPackChecking] = useState(false);
+  const lang = useLang();
   useLang();
 
   async function load() {
@@ -34,6 +38,28 @@ function PackPanelInner({ doc, playheadTicks, onRefresh, onStatus }: Props) {
   useEffect(() => {
     load();
   }, []);
+
+  async function checkPackUpdates() {
+    setPackChecking(true);
+    try {
+      setPackUpd(await api.checkPackUpdates());
+    } catch (e) {
+      onStatus(`资源包更新检查失败: ${String(e).slice(0, 120)}`);
+    } finally {
+      setPackChecking(false);
+    }
+  }
+
+  async function installPack(u: api.PackManifestItem) {
+    try {
+      onStatus(`${t("pack.installing")}: ${u.name} v${u.version}`);
+      await api.downloadPackUpdate(u.url, u.id);
+      await load();
+      onStatus(`${t("pack.installed")}: ${u.name}`);
+    } catch (e) {
+      onStatus(`${t("pack.failed")}: ${String(e).slice(0, 120)}`);
+    }
+  }
 
   async function onImportPack() {
     const picked = await openDialog({ multiple: false, directory: true });
@@ -121,7 +147,31 @@ function PackPanelInner({ doc, playheadTicks, onRefresh, onStatus }: Props) {
       <div style={{ display: "flex", gap: 6 }}>
         <button className="btn" onClick={onImportPack}>导入素材包…</button>
         <button className="btn" onClick={load}>刷新</button>
+        <button
+          className="btn"
+          onClick={() => void checkPackUpdates()}
+          disabled={packChecking}
+          title={t("pack.checkTip")}
+        >
+          {packChecking ? t("pack.checking") : t("pack.check")}
+        </button>
       </div>
+      {packUpd && packUpd.updates.length > 0 && (
+        <div style={{ border: "1px solid var(--border)", borderRadius: "var(--radius-ctl)", padding: "8px 10px" }}>
+          <div style={{ fontSize: 11, fontWeight: 600, color: "var(--accent)", marginBottom: 6 }}>
+            {t("pack.updates")}
+          </div>
+          {packUpd.updates.map((u) => (
+            <div key={u.id} style={{ display: "flex", alignItems: "center", gap: 8, margin: "4px 0", fontSize: 11.5 }}>
+              <span style={{ flex: 1 }}>
+                {u.name} <span style={{ color: "var(--text-dim)" }}>v{u.version}</span>
+                {u.notes && <span style={{ color: "var(--text-dim)" }}> · {u.notes}</span>}
+              </span>
+              <button className="btn sm" onClick={() => void installPack(u)}>{t("pack.install")}</button>
+            </div>
+          ))}
+        </div>
+      )}
       <div style={{ color: "var(--text-dim)" }}>
         目录 ~/.veditor/packs/{'/*'}/veditor-pack.json · 贴纸/文字样式/字幕样式点条目即应用到播放头
       </div>

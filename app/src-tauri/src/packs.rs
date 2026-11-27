@@ -19,6 +19,175 @@ pub(crate) struct PackManifest {
     pub items: Vec<serde_json::Value>,
 }
 
+/// 官方资源包更新清单地址(与软件更新 latest.json 相互独立;官方发布时
+/// 上传 packs.json + 各资源包文件到 R2,客户端在素材包面板内发现并更新)。
+const PACK_MANIFEST_URL: &str = "https://mircut.download.zeadix.com/packs.json";
+
+#[derive(serde::Deserialize, Clone, serde::Serialize)]
+pub(crate) struct OfficialPack {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub url: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub notes_en: String,
+}
+
+#[derive(serde::Deserialize)]
+struct PackManifestFile {
+    #[serde(default)]
+    packs: Vec<OfficialPack>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct InstalledPack {
+    id: String,
+    version: String,
+    file: String,
+    updated_at: String,
+}
+
+fn installed_path() -> std::path::PathBuf {
+    packs_dir().join("installed.json")
+}
+
+fn read_installed() -> Vec<InstalledPack> {
+    std::fs::read_to_string(installed_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_installed(v: &[InstalledPack]) -> Result<(), String> {
+    std::fs::create_dir_all(packs_dir()).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
+    std::fs::write(installed_path(), json).map_err(|e| e.to_string())
+}
+
+/// 检查官方资源包更新:拉取 packs.json,与本地 installed.json 按版本对比;
+/// 未安装的官方包也作为"可安装"返回。
+#[tauri::command(async)]
+pub(crate) fn check_pack_updates() -> Result<serde_json::Value, String> {
+    let body = ureq::get(PACK_MANIFEST_URL)
+        .timeout(std::time::Duration::from_secs(15))
+        .call()
+        .map_err(|e| format!("拉取资源包清单失败: {e}"))?
+        .into_string()
+        .map_err(|e| format!("清单读取失败: {e}"))?;
+    let manifest: PackManifestFile =
+        serde_json::from_str(&body).map_err(|e| format!("清单解析失败: {e}"))?;
+    let installed = read_installed();
+    let ver_of = |id: &str| installed.iter().find(|i| i.id == id).map(|i| i.version.clone());
+    let updates: Vec<serde_json::Value> = manifest
+        .packs
+        .iter()
+        .filter(|p| {
+            ver_of(&p.id)
+                .map(|v| v != p.version)
+                .unwrap_or(true)
+        })
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id, "name": p.name, "version": p.version,
+                "url": p.url, "notes": p.notes, "notes_en": p.notes_en,
+                "installed": ver_of(&p.id).unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "installed": installed,
+        "updates": updates,
+        "total": manifest.packs.len(),
+    }))
+}
+
+/// 下载官方资源包(单文件 veditor-pack 清单)→ 落到 packs_dir/official-<id>/ 并
+/// 走既有 import_pack 导入 → 记录版本到 installed.json;进度经
+/// pack-download-progress 事件推送;完成后自动刷新素材包列表。
+#[tauri::command(async)]
+pub(crate) async fn download_pack_update(
+    app: tauri::AppHandle,
+    url: String,
+    id: String,
+) -> Result<String, String> {
+    // 注:async 包装在下方返回处(与 main.rs download_update 相同模式)
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read;
+        let safe: String = id
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let dir = packs_dir().join(format!("official-{safe}"));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dest = dir.join("veditor-pack.json");
+        let resp = ureq::get(&url)
+            .timeout(std::time::Duration::from_secs(300))
+            .call()
+            .map_err(|e| format!("下载失败: {e}"))?;
+        let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok());
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 16384];
+        let mut received: u64 = 0;
+        let mut last: i64 = -1;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("下载中断: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            received += n as u64;
+            if let Some(t) = total {
+                let pct = (received as f64 / t as f64 * 100.0).round() as i64;
+                if pct != last {
+                    last = pct;
+                    let _ = tauri::Emitter::emit(
+                        &app,
+                        "pack-download-progress",
+                        serde_json::json!({ "id": id, "percent": pct, "done": false }),
+                    );
+                }
+            }
+        }
+        let text = String::from_utf8(out).map_err(|_| "资源包不是有效的 UTF-8 文本".to_string())?;
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("资源包解析失败: {e}"))?;
+        if v.get("format").and_then(|x| x.as_str()) != Some("veditor-pack") {
+            return Err("资源包 format 字段不是 veditor-pack".into());
+        }
+        let version = v
+            .get("version")
+            .and_then(|x| x.as_str())
+            .unwrap_or("0")
+            .to_string();
+        std::fs::write(&dest, &text).map_err(|e| format!("写入失败: {e}"))?;
+        let info = import_pack(dir.to_string_lossy().to_string())?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut installed = read_installed();
+        installed.retain(|i| i.id != id);
+        installed.push(InstalledPack {
+            id: id.clone(),
+            version: version.clone(),
+            file: dest.to_string_lossy().to_string(),
+            updated_at: now.to_string(),
+        });
+        write_installed(&installed)?;
+        let _ = tauri::Emitter::emit(
+            &app,
+            "pack-download-progress",
+            serde_json::json!({ "id": id, "percent": 100, "done": true, "name": info.get("name") }),
+        );
+        Ok(dest.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("task failed: {e}"))?
+}
+
 /// 素材包根目录(~/.veditor/packs)。
 fn packs_dir() -> std::path::PathBuf {
     std::env::var("HOME")

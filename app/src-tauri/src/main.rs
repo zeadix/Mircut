@@ -299,7 +299,7 @@ use state::AppState;
 use state::Inner;
 use std::path::PathBuf;
 #[allow(unused_imports)]
-use util::{base64_encode, chrono_like_now, log_js_error, percent_decode, ping, uuid_of};
+use util::{base64_encode, chrono_like_now, log_js_error, percent_decode, ping, read_text_file, uuid_of, write_text_file};
 #[allow(unused_imports)]
 use veditor_core::{
     AddClip, AddMarker, AddTrack, Asset, AssetRef, Clip, ClipFx, Command, Document, Marker,
@@ -483,6 +483,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             ping,
+            read_text_file,
+            write_text_file,
             read_media_base64,
             log_js_error,
             preview_asset_frame,
@@ -540,6 +542,7 @@ fn main() {
             transcribe_timeline,
             apply_subtitle_segments,
             get_subtitles,
+            set_subtitle_style,
             set_subtitle_cue,
             add_subtitle_cue,
             remove_subtitle_cue,
@@ -591,6 +594,10 @@ fn main() {
             get_doc_snapshot,
             list_packs,
             import_pack,
+            check_pack_updates,
+            download_pack_update,
+            read_text_file,
+            write_text_file,
             export_pack,
             apply_pack_item,
             list_models,

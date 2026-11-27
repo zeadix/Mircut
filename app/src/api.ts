@@ -510,6 +510,37 @@ export async function downloadUpdate(url: string): Promise<string> {
   return invoke("download_update", { url });
 }
 
+export interface PackManifestItem {
+  id: string;
+  name: string;
+  version: string;
+  url: string;
+  notes?: string;
+  notes_en?: string;
+  installed?: string;
+}
+export interface PackUpdateReport {
+  updates: PackManifestItem[];
+  installed: { id: string; version: string; file: string; updated_at: string }[];
+  total: number;
+}
+/// 检查官方资源包更新(独立于软件更新;清单为 packs.json)。
+export async function checkPackUpdates(): Promise<PackUpdateReport> {
+  return invoke("check_pack_updates");
+}
+/// 下载并导入官方资源包(进度经 pack-download-progress 事件推送)。
+export async function downloadPackUpdate(url: string, id: string): Promise<string> {
+  return invoke("download_pack_update", { url, id });
+}
+/// 读取文本文件(布局方案导入)。
+export async function readTextFile(path: string): Promise<string> {
+  return invoke("read_text_file", { path });
+}
+/// 写文本文件(布局方案导出)。
+export async function writeTextFile(path: string, content: string): Promise<void> {
+  return invoke("write_text_file", { path, content });
+}
+
 /// 一键安装语音识别引擎(自动下载预编译 whisper-cli / macOS 走 Homebrew)。
 export async function installWhisperEngine(): Promise<boolean> {
   return invoke("install_whisper_engine");

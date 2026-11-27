@@ -531,11 +531,9 @@ function mockInvoke(cmd: string, args: Record<string, unknown> = {}): unknown {
     }
     case "detach_audio":
     case "ripple_delete":
-    case "roll_edit":
-    case "move_clips":
-    case "set_clip_range":
     case "undo":
     case "redo":
+      // roll_edit/move_clips/set_clip_range 已在上方真实实现,勿在此重复声明
       return true;
     case "set_marker": {
       // 编辑标签/颜色(空色串 = 回默认色)
@@ -709,6 +707,21 @@ function mockInvoke(cmd: string, args: Record<string, unknown> = {}): unknown {
         changes: ["新增: 曲线变速与速度关键帧", "修复: 时间轴拖动卡顿"],
         changesEn: ["mock release notes"],
       };
+    case "check_pack_updates":
+      return {
+        updates: [
+          { id: "official-stickers", name: "官方贴纸包(示例)", version: "1.0.0", url: "https://example.com/pack.json", notes: "示例资源包", notes_en: "Sample pack", installed: "" }
+        ],
+        installed: [],
+        total: 1,
+      };
+    case "download_pack_update": {
+      return "~/.veditor/packs/official-stickers/veditor-pack.json(已导入,刷新素材包列表可见)";
+    }
+    case "read_text_file":
+      return "{}";
+    case "write_text_file":
+      return true;
     case "download_update":
       return "/tmp/veditor-mock-installer";
     default:
