@@ -44,14 +44,17 @@ export default function ClickSpark({
     return () => window.removeEventListener("click", onClick);
   }, [sparkCount]);
 
+  const hasSparks = sparks.length > 0;
   useEffect(() => {
+    // 无火花时完全不启动循环(原实现空闲期也每帧 setState,是整树 60 次/秒重渲染的元凶)
+    if (!hasSparks) return;
     const tick = (t: number) => {
       setSparks((prev) => prev.filter((s) => t - s.startTime < duration));
       frameRef.current = requestAnimationFrame(tick);
     };
     frameRef.current = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frameRef.current);
-  }, [duration]);
+  }, [duration, hasSparks]);
 
   return (
     <>

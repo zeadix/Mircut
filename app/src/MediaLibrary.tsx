@@ -318,22 +318,25 @@ function MediaLibraryInner({
         outline: mediaSel.has(a.id) ? "1px solid var(--primary)" : undefined,
       }}
     >
-      {!a.has_video && a.has_audio ? (
-        <MiniWaveform peaks={waveforms[a.id] ?? []} />
-      ) : thumbs[a.id] ? (
-        <img src={thumbs[a.id]} style={{ width: "100%", borderRadius: "var(--radius-ctl)" }} />
-      ) : (
-        <div style={{ background: "var(--surface)", height: 70, borderRadius: "var(--radius-ctl)", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--text-dim)", fontSize: 11 }}>
-          {isTextAsset(a) ? "文本" : a.has_video ? "视频" : "音频"}
-        </div>
-      )}
-      <div style={{ fontSize: 11, marginTop: 4, color: "var(--text)", display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
-        <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          {a.name ?? a.path.split("/").pop()}
-        </span>
-        <div style={{ color: "var(--text-dim)", flexShrink: 0 }}>
-          {showDuration(a) ? `${a.duration_secs.toFixed(1)}s` : ""}
-        </div>
+      {/* 统一 16:9 缩略图(裁切填充;时长角标) */}
+      <div className="media-thumb">
+        {!a.has_video && a.has_audio ? (
+          <MiniWaveform peaks={waveforms[a.id] ?? []} />
+        ) : thumbs[a.id] ? (
+          <img src={thumbs[a.id]} alt={a.name ?? a.path} />
+        ) : (
+          <div className="media-thumb-ph">
+            {isTextAsset(a) ? "文本" : a.has_video ? "视频" : "音频"}
+          </div>
+        )}
+        {showDuration(a) && <span className="media-dur">{a.duration_secs.toFixed(1)}s</span>}
+      </div>
+      {/* 文件名:两行完整可读(超出行数截断,悬停 title 显示全名) */}
+      <div className="media-name" title={a.name ?? a.path}>
+        {a.name ?? a.path.split("/").pop()}
+      </div>
+      <div className="media-meta">
+        <span>{(a.tags ?? []).length > 0 ? a.tags!.join(" ") : isTextAsset(a) ? "文本" : a.has_video ? (a.width ? `${a.width}×${a.height}` : "视频") : "音频"}</span>
         <Dropdown
           trigger={["click"]}
           placement="bottomRight"
@@ -348,7 +351,16 @@ function MediaLibraryInner({
               domEvent.stopPropagation();
               if (key === "edit") openAssetEdit(a);
               if (key === "remove") void onRemoveAsset(a.id);
-              if (key === "delfile") void onDeleteAssetFile(a.id);
+              if (key === "delfile")
+                Modal.confirm({
+                  title: "删除文件",
+                  content: `将从磁盘永久删除「${a.name}」,此操作不可撤销。`,
+                  okText: "删除",
+                  okButtonProps: { danger: true },
+                  cancelText: "取消",
+                  maskClosable: true,
+                  onOk: () => onDeleteAssetFile(a.id),
+                });
             },
           }}
         >
@@ -361,15 +373,6 @@ function MediaLibraryInner({
             <DotsThreeOutlineVertical size={12} weight="fill" />
           </button>
         </Dropdown>
-        {(a.tags ?? []).length > 0 && (
-          <div style={{ marginTop: 2, display: "flex", gap: 4, flexWrap: "wrap", width: "100%" }}>
-            {a.tags!.map((t) => (
-              <span key={t} style={{ background: "var(--tag-bg)", borderRadius: "var(--radius-ctl)", padding: "1px 4px", fontSize: 10, color: "var(--tag-text)" }}>
-                {t}
-              </span>
-            ))}
-          </div>
-        )}
       </div>
     </div>
     </FadeContent>
@@ -596,7 +599,7 @@ function MediaLibraryInner({
           {shownAssets.map((a) => compactCell(a))}
         </div>
       ) : (
-        <div style={{ display: "grid", gridTemplateColumns: mediaView === "grid" ? "1fr 1fr" : "1fr", gap: 6 }}>
+        <div style={{ display: "grid", gridTemplateColumns: mediaView === "grid" ? "repeat(auto-fill, minmax(128px, 1fr))" : "1fr", gap: 10 }}>
           {shownAssets.map((a) => mediaCard(a))}
           {visibleAssets.length > shownAssets.length && (
             <button

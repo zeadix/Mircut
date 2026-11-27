@@ -10,7 +10,7 @@ test("冒烟:加载->素材上轨->分割->删除->导出队列", async ({ page 
   await page.goto("/");
 
   // 1. 应用加载:顶栏/媒体库/时间轴可见;导入区 = 导入(文件单/多选)+ 文件夹(批量)
-  await expect(page.locator("header strong")).toHaveText("VEditor");
+  await expect(page.locator("header strong")).toHaveText("MirCut");
   await expect(page.locator('[data-veditor-drop="timeline"]')).toBeVisible();
   await expect(page.locator(".asset-card").first()).toBeVisible();
   await expect(page.getByRole("button", { name: "导入" })).toBeVisible();
@@ -30,8 +30,8 @@ test("冒烟:加载->素材上轨->分割->删除->导出队列", async ({ page 
   // 4. 快捷键 S 分割(选中后)
   await page.keyboard.press("s");
 
-  // 5. 右键菜单:打开项目菜单(原「文件」改名)
-  await page.getByRole("button", { name: "项目", exact: true }).click();
+  // 5. 右键菜单:打开文件菜单
+  await page.getByRole("button", { name: "文件", exact: true }).click();
   await expect(page.locator("text=新建工程")).toBeVisible();
   await page.keyboard.press("Escape");
   await page.mouse.click(10, 400); // 关掉文件菜单浮层
@@ -125,11 +125,13 @@ test("冒烟:AI 面板(模型管理/抠像/音色)", async ({ page }) => {
   await expect(
     rightAside.getByRole("button", { name: /AI 人像抠像/ })
   ).toBeVisible();
-  await expect(rightAside.getByText(/音频时差/)).toBeVisible();
-  await expect(rightAside.locator("legend").filter({ hasText: "音频滤镜" })).toHaveCount(0);
-  // 抠像滑条存在(时序平滑 + 边缘精修)
+  // 抠像滑条存在(时序平滑 + 边缘精修;同在「视频」标签页)
   await expect(rightAside.getByText(/时序平滑 \d+ 帧/)).toBeVisible();
   await expect(rightAside.getByText(/边缘精修 \d+\.\d/)).toBeVisible();
+  await rightAside.getByRole("tab", { name: "音频" }).click(); // 音频时差在「音频」标签页
+  await expect(rightAside.getByText(/音频时差/)).toBeVisible();
+  await expect(rightAside.locator("legend").filter({ hasText: "音频滤镜" })).toHaveCount(0);
+  await rightAside.getByRole("tab", { name: "视频" }).click(); // 回到视频页(后续步骤在其上进行)
 
   // 音乐纯音频块(90-180 ticks = 45-90px):AI 人声分离(高级音频专属)
   await page.mouse.click(cbox.x + 60, cbox.y + 60);
@@ -169,10 +171,14 @@ test("冒烟:主题 token 完整性(暗色默认 + 亮色切换)", async ({ page
   expect(dark.text).toBeTruthy();
   // 自引用 token 会解析为空 -> 显式断言非空即防回归
 
-  // 切亮色(主题菜单)
-  await page.getByRole("button", { name: "主题", exact: true }).click();
-  await page.getByRole("menuitem", { name: /切换亮\/暗主题/ }).click();
-  await page.waitForTimeout(300);
+  // 切亮色(经设置存储 + 启动应用;子菜单交互由 preview.spec 图像尺寸用例覆盖)
+  await page.evaluate(() => {
+    const s = JSON.parse(localStorage.getItem("veditor-settings") || "{}");
+    s.theme = "light";
+    localStorage.setItem("veditor-settings", JSON.stringify(s));
+  });
+  await page.reload();
+  await page.waitForTimeout(800);
   const light = await page.evaluate(() => ({
     theme: document.documentElement.dataset.theme,
     bg: getComputedStyle(document.documentElement).getPropertyValue("--bg").trim(),

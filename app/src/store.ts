@@ -72,6 +72,8 @@ function normalizeDoc(d: Document): Document {
 let refreshLast = 0;
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 let refreshPending = false;
+/// 刷新请求进行中又有编辑到达:置位,本次完成后立刻补拉(修复「编辑后的 UI 回弹/陈旧」)
+let refreshQueued = false;
 
 export const useEditor = create<EditorState>((set, get) => ({
   doc: null,
@@ -133,7 +135,10 @@ export const useEditor = create<EditorState>((set, get) => ({
       return;
     }
     refreshLast = now;
-    if (get().refreshing) return;
+    if (get().refreshing) {
+      refreshQueued = true;
+      return;
+    }
     set({ refreshing: true });
     try {
       const d = await api.getDocument();
@@ -146,6 +151,10 @@ export const useEditor = create<EditorState>((set, get) => ({
       /* 后端不可用时保持现状 */
     } finally {
       set({ refreshing: false });
+      if (refreshQueued) {
+        refreshQueued = false;
+        void get().refresh();
+      }
     }
   },
 }));

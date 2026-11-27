@@ -191,6 +191,17 @@ pub(crate) fn get_subtitles(state: State<'_, AppState>) -> veditor_core::Subtitl
     inner.doc.subtitles.clone()
 }
 
+/// 设置字幕样式(字号/颜色/描边/粗细/垂直位置;可撤销,导出与预览实时生效)。
+#[tauri::command]
+pub(crate) fn set_subtitle_style(
+    style: veditor_core::SubtitleStyle,
+    state: State<'_, AppState>,
+) -> bool {
+    let mut inner = state.inner.lock().unwrap();
+    inner.exec(Box::new(veditor_core::SetSubtitleStyle::new(style)));
+    true
+}
+
 #[tauri::command]
 pub(crate) fn set_subtitle_cue(
     index: usize,
