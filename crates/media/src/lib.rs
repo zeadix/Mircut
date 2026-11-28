@@ -291,8 +291,9 @@ fn waveform_inner(path: &Path, samples_per_sec: u32) -> Result<Waveform> {
     let mut peaks = Vec::with_capacity(total_samples / block + 1);
     for chunk in bytes.chunks_exact(block * 4) {
         let mut peak = 0.0f32;
-        for s in chunk.chunks_exact(4) {
-            let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]).abs();
+        // as_chunks:固定 4 字节一组,编译期长度(满足新版 clippy 的 chunks_exact_to_as_chunks)
+        for s in chunk.as_chunks::<4>().0 {
+            let v = f32::from_le_bytes(*s).abs();
             if v > peak {
                 peak = v;
             }
