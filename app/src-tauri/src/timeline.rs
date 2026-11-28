@@ -659,8 +659,8 @@ pub(crate) fn drop_asset(
     // 字幕文件(srt):按 cue 拆分为多个文字块(时间与文本来自字幕文件)
     if ext == "srt" {
         let content = std::fs::read_to_string(&asset.path).unwrap_or_default();
-        let tps_f = (inner.doc.timebase.num / inner.doc.timebase.den.max(1)) as f64;
-        let cues = veditor_core::parse_srt(&content, tps_f as i64);
+        let tps_f = inner.doc.timebase.num as f64 / inner.doc.timebase.den.max(1) as f64;
+        let cues = veditor_core::parse_srt(&content, tps_f);
         if cues.is_empty() {
             return Err("字幕文件中没有可用的字幕条目".into());
         }
@@ -700,7 +700,7 @@ pub(crate) fn drop_asset(
         }
         return Ok(format!("srt:{added}"));
     }
-    let tps_f = (inner.doc.timebase.num / inner.doc.timebase.den.max(1)) as f64;
+    let tps_f = inner.doc.timebase.num as f64 / inner.doc.timebase.den.max(1) as f64;
     let duration = if is_still {
         (3.0 * tps_f).round() as i64
     } else {
@@ -1021,12 +1021,12 @@ pub(crate) fn set_clip_range(
         return Err("片段不存在".into());
     };
     let tb = inner.doc.timebase;
-    let tps = tb.num / tb.den.max(1);
+    let tps = tb.num as f64 / tb.den.max(1) as f64;
     if duration_secs <= 0.0 {
         return Err("时长必须大于 0".into());
     }
-    let new_start = (timeline_start_secs * tps as f64).round() as i64;
-    let new_duration = (duration_secs * tps as f64).round() as i64;
+    let new_start = (timeline_start_secs * tps).round() as i64;
+    let new_duration = (duration_secs * tps).round() as i64;
     let delta = source_in_secs - clip.asset.source_in;
     let track = clip.track_id.clone();
     inner.exec(Box::new(veditor_core::SetClipRange::new(
@@ -1063,8 +1063,8 @@ pub(crate) fn trim_clip(
         return Err("素材不存在".into());
     };
     let tb = inner.doc.timebase;
-    let tps = tb.num / tb.den.max(1);
-    let min_ticks = tps.max(1); // 最短 1 帧
+    let tps = tb.num as f64 / tb.den.max(1) as f64;
+    let min_ticks = (tps.round() as i64).max(1); // 最短 1 帧
 
     // 钳制:时长至少 1 帧,source 区间不越素材界
     let mut dur = new_duration.max(min_ticks);
@@ -1179,8 +1179,8 @@ pub(crate) fn roll_edit(
 ) -> Result<(), String> {
     let mut inner = state.inner.lock().unwrap();
     let tb = inner.doc.timebase;
-    let tps = tb.num / tb.den.max(1);
-    let min_ticks = tps.max(1);
+    let tps = tb.num as f64 / tb.den.max(1) as f64;
+    let min_ticks = (tps.round() as i64).max(1);
     let Some(left) = inner.doc.clip(&left_id).cloned() else {
         return Err("左片段不存在".into());
     };

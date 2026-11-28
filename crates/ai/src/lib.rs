@@ -93,7 +93,7 @@ impl Transcriber for WhisperCli {
             String::from_utf8_lossy(&out.stderr)
         );
         let srt = String::from_utf8_lossy(&out.stdout).to_string();
-        let cues = veditor_core::parse_srt(&srt, 1000);
+        let cues = veditor_core::parse_srt(&srt, 1000.0);
         Ok(cues
             .into_iter()
             .map(|c| TranscriptSegment {

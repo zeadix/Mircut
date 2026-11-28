@@ -74,7 +74,7 @@ fn build_timeline_mixdown(state: &State<'_, AppState>) -> Result<PathBuf, String
         let mut inner = state.inner.lock().unwrap();
         inner.ensure();
         let tb = inner.doc.timebase;
-        let tps = (tb.num / tb.den.max(1)) as f64;
+        let tps = tb.num as f64 / tb.den.max(1) as f64;
         // 收集全部含音频的片段(时间轴绝对位置)
         let mut items: Vec<(String, i64, f64, f64)> = Vec::new(); // (path, start_ms, src_in, dur_secs)
         for c in inner.doc.clips.iter() {
@@ -177,12 +177,12 @@ pub(crate) fn apply_subtitle_segments(
 ) -> bool {
     let mut inner = state.inner.lock().unwrap();
     let tb = inner.doc.timebase;
-    let tps = tb.num / tb.den.max(1);
+    let tps = tb.num as f64 / tb.den.max(1) as f64;
     let cues: Vec<veditor_core::SubtitleCue> = segments
         .into_iter()
         .map(|s| veditor_core::SubtitleCue {
-            start: (s.start_secs as i64 * tps) + offset_ticks,
-            end: (s.end_secs as i64 * tps) + offset_ticks,
+            start: ((s.start_secs * tps).round() as i64) + offset_ticks,
+            end: ((s.end_secs * tps).round() as i64) + offset_ticks,
             text: s.text,
         })
         .collect();
@@ -249,7 +249,7 @@ pub(crate) fn import_srt(path: String, state: State<'_, AppState>) -> Result<usi
     let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut inner = state.inner.lock().unwrap();
     let tb = inner.doc.timebase;
-    let tps = tb.num / tb.den.max(1);
+    let tps = tb.num as f64 / tb.den.max(1) as f64;
     let cues = veditor_core::parse_srt(&content, tps);
     let n = cues.len();
     inner.exec(Box::new(veditor_core::SetSubtitleCues::new(cues)));
@@ -260,7 +260,7 @@ pub(crate) fn import_srt(path: String, state: State<'_, AppState>) -> Result<usi
 pub(crate) fn export_srt(path: String, state: State<'_, AppState>) -> Result<(), String> {
     let inner = state.inner.lock().unwrap();
     let tb = inner.doc.timebase;
-    let tps = tb.num / tb.den.max(1);
+    let tps = tb.num as f64 / tb.den.max(1) as f64;
     let srt = veditor_core::to_srt(&inner.doc.subtitles.cues, tps);
     std::fs::write(&path, srt).map_err(|e| e.to_string())
 }
@@ -270,7 +270,7 @@ pub(crate) fn import_ass(path: String, state: State<'_, AppState>) -> Result<usi
     let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut inner = state.inner.lock().unwrap();
     let tb = inner.doc.timebase;
-    let tps = tb.num / tb.den.max(1);
+    let tps = tb.num as f64 / tb.den.max(1) as f64;
     let cues = veditor_core::parse_ass(&content, tps);
     let n = cues.len();
     inner.exec(Box::new(veditor_core::SetSubtitleCues::new(cues)));
@@ -281,7 +281,7 @@ pub(crate) fn import_ass(path: String, state: State<'_, AppState>) -> Result<usi
 pub(crate) fn export_ass(path: String, state: State<'_, AppState>) -> Result<(), String> {
     let inner = state.inner.lock().unwrap();
     let tb = inner.doc.timebase;
-    let tps = tb.num / tb.den.max(1);
+    let tps = tb.num as f64 / tb.den.max(1) as f64;
     let style = inner.doc.subtitles.style.clone();
     let ass = veditor_core::to_ass(&inner.doc.subtitles.cues, &style, tps, (1920, 1080));
     std::fs::write(&path, ass).map_err(|e| e.to_string())

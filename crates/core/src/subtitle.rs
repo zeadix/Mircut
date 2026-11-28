@@ -52,9 +52,11 @@ pub struct SubtitleTrack {
 }
 
 /// 解析 SRT 文本("HH:MM:SS,mmm --> HH:MM:SS,mmm")。
-pub fn parse_srt(content: &str, ticks_per_sec: i64) -> Vec<SubtitleCue> {
+pub fn parse_srt(content: &str, ticks_per_sec: f64) -> Vec<SubtitleCue> {
     let mut cues = Vec::new();
-    let blocks = content.split("\n\n");
+    // CRLF 文件:块分隔是 "\r\n\r\n",不含 "\n\n" —— 不归一化则整文件被当成单条字幕
+    let normalized = content.replace("\r\n", "\n");
+    let blocks = normalized.split("\n\n");
     for block in blocks {
         let lines: Vec<&str> = block.lines().filter(|l| !l.trim().is_empty()).collect();
         if lines.len() < 2 {
@@ -72,8 +74,8 @@ pub fn parse_srt(content: &str, ticks_per_sec: i64) -> Vec<SubtitleCue> {
             continue;
         }
         cues.push(SubtitleCue {
-            start: (start * ticks_per_sec as f64).round() as i64,
-            end: (end * ticks_per_sec as f64).round() as i64,
+            start: (start * ticks_per_sec).round() as i64,
+            end: (end * ticks_per_sec).round() as i64,
             text,
         });
     }
@@ -107,7 +109,7 @@ fn parse_srt_time_pair(line: &str) -> Option<(f64, f64)> {
 }
 
 /// 导出 SRT 文本。
-pub fn to_srt(cues: &[SubtitleCue], ticks_per_sec: i64) -> String {
+pub fn to_srt(cues: &[SubtitleCue], ticks_per_sec: f64) -> String {
     let fmt = |t: i64| {
         let total_ms = (t as f64 / ticks_per_sec as f64 * 1000.0).round() as i64;
         let ms = total_ms % 1000;
@@ -135,7 +137,7 @@ pub fn to_srt(cues: &[SubtitleCue], ticks_per_sec: i64) -> String {
 
 /// 解析 ASS/SSA 对话事件("Dialogue: 0,H:MM:SS.cc,H:MM:SS.cc,样式,...,文本")。
 /// 样式/位置信息不保留(仅时间轴与文本);\N/\n 换行、{\...}特效标签剥离。
-pub fn parse_ass(content: &str, ticks_per_sec: i64) -> Vec<SubtitleCue> {
+pub fn parse_ass(content: &str, ticks_per_sec: f64) -> Vec<SubtitleCue> {
     let mut cues = Vec::new();
     for line in content.lines() {
         let line = line.trim();
@@ -167,8 +169,8 @@ pub fn parse_ass(content: &str, ticks_per_sec: i64) -> Vec<SubtitleCue> {
             continue;
         }
         cues.push(SubtitleCue {
-            start: (start * ticks_per_sec as f64).round() as i64,
-            end: (end * ticks_per_sec as f64).round() as i64,
+            start: (start * ticks_per_sec).round() as i64,
+            end: (end * ticks_per_sec).round() as i64,
             text,
         });
     }
@@ -212,7 +214,7 @@ fn parse_ass_time(s: &str) -> Option<f64> {
 pub fn to_ass(
     cues: &[SubtitleCue],
     style: &SubtitleStyle,
-    ticks_per_sec: i64,
+    ticks_per_sec: f64,
     play_res: (u32, u32),
 ) -> String {
     let fmt = |t: i64| {
@@ -268,18 +270,36 @@ pub fn to_ass(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn parse_srt_handles_crlf() {
+        let content = "1\r\n00:00:01,000 --> 00:00:02,500\r\n第一句\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\n第二句\r\n";
+        let cues = parse_srt(content, 30.0);
+        assert_eq!(cues.len(), 2, "CRLF 应拆出 2 条,实际 {} 条", cues.len());
+        assert_eq!(cues[0].text, "第一句");
+        assert_eq!(cues[0].start, 30);
+        assert_eq!(cues[1].end, 4 * 30);
+    }
+
+    #[test]
+    fn parse_srt_rounds_to_tick() {
+        // 29.97fps:tps = 29.97(浮点);非整秒毫秒不得截断
+        let cues = parse_srt("1\n00:00:01,300 --> 00:00:02,700\n测试\n", 30.0);
+        assert_eq!(cues[0].start, 39); // 1.3s × 30 = 39
+        assert_eq!(cues[0].end, 81); // 2.7s × 30 = 81
+    }
     use super::*;
 
     #[test]
     fn srt_roundtrip() {
         let srt = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:04,000\n世界\n第二行\n\n";
-        let cues = parse_srt(srt, 30);
+        let cues = parse_srt(srt, 30.0);
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].start, 30);
         assert_eq!(cues[0].end, 75);
         assert_eq!(cues[1].text, "世界\n第二行");
-        let out = to_srt(&cues, 30);
-        let back = parse_srt(&out, 30);
+        let out = to_srt(&cues, 30.0);
+        let back = parse_srt(&out, 30.0);
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].start, 30);
         assert_eq!(back[1].text, "世界\n第二行");
@@ -288,7 +308,7 @@ mod tests {
     #[test]
     fn parse_skips_malformed_blocks() {
         let srt = "garbage\n\n1\n00:00:01,000 --> 00:00:02,000\nOK\n\n";
-        let cues = parse_srt(srt, 30);
+        let cues = parse_srt(srt, 30.0);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "OK");
     }
@@ -296,7 +316,7 @@ mod tests {
     #[test]
     fn ass_parse_and_roundtrip() {
         let ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\fad(200,200)}你好\\N世界\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,带,逗号文本\n";
-        let cues = parse_ass(ass, 30);
+        let cues = parse_ass(ass, 30.0);
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].start, 30);
         assert_eq!(cues[0].end, 75);
@@ -304,8 +324,8 @@ mod tests {
         assert_eq!(cues[1].text, "带,逗号文本");
         // roundtrip
         let style = SubtitleStyle::default();
-        let out = to_ass(&cues, &style, 30, (1920, 1080));
-        let back = parse_ass(&out, 30);
+        let out = to_ass(&cues, &style, 30.0, (1920, 1080));
+        let back = parse_ass(&out, 30.0);
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].start, 30);
         assert_eq!(back[0].text, "你好\n世界");
