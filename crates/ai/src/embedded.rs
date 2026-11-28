@@ -47,8 +47,29 @@ impl WhisperEmbedded {
     }
 }
 
+impl WhisperEmbedded {
+    /// 带进度回调的转写(whisper-rs 进度 0-100 经通道送出;推理在调用线程阻塞)。
+    pub fn transcribe_with_progress(
+        &mut self,
+        media: &Path,
+        progress: std::sync::mpsc::Sender<i32>,
+    ) -> Result<Vec<TranscriptSegment>, anyhow::Error> {
+        self.transcribe_impl(media, Some(progress))
+    }
+}
+
 impl Transcriber for WhisperEmbedded {
     fn transcribe(&mut self, media: &Path) -> Result<Vec<TranscriptSegment>, anyhow::Error> {
+        self.transcribe_impl(media, None)
+    }
+}
+
+impl WhisperEmbedded {
+    fn transcribe_impl(
+        &mut self,
+        media: &Path,
+        progress_tx: Option<std::sync::mpsc::Sender<i32>>,
+    ) -> Result<Vec<TranscriptSegment>, anyhow::Error> {
         use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
         if !self.is_available() {
@@ -77,6 +98,12 @@ impl Transcriber for WhisperEmbedded {
         } else {
             Some(self.language.as_str())
         });
+        // 进度回调:whisper-rs 0-100 经通道送调用方(FFI 回调内不能阻塞,仅 send)
+        if let Some(tx) = progress_tx {
+            params.set_progress_callback_safe(move |p: i32| {
+                let _ = tx.send(p);
+            });
+        }
         params.set_print_progress(false);
         params.set_print_special(false);
         params.set_print_realtime(false);

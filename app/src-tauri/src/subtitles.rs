@@ -12,7 +12,11 @@ pub(crate) struct AsrResult {
 }
 
 /// 识别单个媒体文件(whisper 优先,降级静音切分)。
-fn transcribe_media(media: &std::path::Path) -> Result<AsrResult, String> {
+/// progress = whisper 进度通道(0-100;仅进程内引擎支持,外部 CLI/静音切分忽略)。
+fn transcribe_media(
+    media: &std::path::Path,
+    progress: Option<std::sync::mpsc::Sender<i32>>,
+) -> Result<AsrResult, String> {
     let models_dir =
         std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".veditor/models");
     let model = ["ggml-small.bin", "ggml-base.bin"]
@@ -23,7 +27,10 @@ fn transcribe_media(media: &std::path::Path) -> Result<AsrResult, String> {
     let engine;
     let segments = if let Some(model) = &model {
         let mut emb = veditor_ai::embedded::WhisperEmbedded::new(model);
-        match emb.transcribe(media) {
+        match match progress {
+            Some(tx) => emb.transcribe_with_progress(media, tx),
+            None => emb.transcribe(media),
+        } {
             Ok(s) => {
                 engine = "whisper-embedded".into();
                 s
@@ -59,9 +66,34 @@ fn transcribe_media(media: &std::path::Path) -> Result<AsrResult, String> {
 }
 
 #[tauri::command(async)]
-pub(crate) fn transcribe(path: String, state: State<'_, AppState>) -> Result<AsrResult, String> {
-    let r = transcribe_media(std::path::Path::new(&path))?;
+pub(crate) async fn transcribe(
+    path: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AsrResult, String> {
+    use tauri::Emitter;
     let _ = state;
+    // 推理放阻塞线程池;whisper 进度(0-100)经通道转发为 Tauri 事件
+    let (tx, rx) = std::sync::mpsc::channel::<i32>();
+    let p = path.clone();
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        transcribe_media(std::path::Path::new(&p), Some(tx))
+    });
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(60)) {
+            Ok(percent) => {
+                let _ = app.emit("transcribe-progress", serde_json::json!({ "percent": percent }));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // 识别仍在进行;Timeout 仅用于让出事件循环
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let r = task
+        .await
+        .map_err(|e| format!("识别任务失败: {e}"))??;
+    let _ = app.emit("transcribe-progress", serde_json::json!({ "percent": 100 }));
     Ok(r)
 }
 
@@ -165,7 +197,7 @@ fn build_timeline_mixdown(state: &State<'_, AppState>) -> Result<PathBuf, String
 #[tauri::command(async)]
 pub(crate) fn transcribe_timeline(state: State<'_, AppState>) -> Result<AsrResult, String> {
     let wav = build_timeline_mixdown(&state)?;
-    let r = transcribe_media(&wav)?;
+    let r = transcribe_media(&wav, None)?;
     let _ = std::fs::remove_file(wav);
     Ok(r)
 }

@@ -15,6 +15,19 @@ interface Props {
 function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
   const [track, setTrack] = useState<SubtitleTrack | null>(null);
   const [status, setStatus] = useState("");
+
+  // AI 识别进度:后端 whisper 推理经 transcribe-progress 事件推送 0-100
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listen<{ percent: number }>("transcribe-progress", (e) => {
+      setStatus(`识别中… ${e.payload.percent}%`);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
   /// AI 模型管理。
   const [models, setModels] = useState<api.ModelInfo[]>([]);
   /// whisper-cli 引擎是否可用(任意模型缺引擎时显示设置入口)。
