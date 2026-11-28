@@ -15,7 +15,12 @@ interface Props {
 function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
   const [track, setTrack] = useState<SubtitleTrack | null>(null);
   const [status, setStatus] = useState("");
+  /// 识别设置:模型(已下载列表;空 = 缺省 small→base)+ 语言。
+  const [selModel, setSelModel] = useState("");
+  const [lang, setLang] = useState("auto");
+  const [transcribing, setTranscribing] = useState(false);
 
+  // 模型列表就绪后自动选中第一个已下载模型(用户可改选)
   // AI 识别进度:后端 whisper 推理经 transcribe-progress 事件推送 0-100
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -30,6 +35,14 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
   }, []);
   /// AI 模型管理。
   const [models, setModels] = useState<api.ModelInfo[]>([]);
+
+  // 模型列表就绪后自动选中第一个已下载模型(用户可改选)
+  useEffect(() => {
+    if (!selModel) {
+      const dl = models.find((m) => m.downloaded);
+      if (dl) setSelModel(dl.id);
+    }
+  }, [models, selModel]);
   /// whisper-cli 引擎是否可用(任意模型缺引擎时显示设置入口)。
   const [engineMissing, setEngineMissing] = useState(false);
   const [settingEngine, setSettingEngine] = useState(false);
@@ -184,18 +197,34 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
       const ok = await installEngineInner();
       if (!ok) return; // 安装失败:状态栏已提示
     }
-    setStatus("识别中…");
+    setTranscribing(true);
+    setStatus("识别中… 0%");
     try {
-      const r = await invoke<{ segments: { start_secs: number; end_secs: number; text: string }[]; engine: string }>(
+      const r = await invoke<{ segments: { start_secs: number; end_secs: number; text: string }[]; engine: string; cancelled?: boolean }>(
         "transcribe",
-        { path }
+        { path, modelId: selModel || undefined, language: lang }
       );
+      if (r.cancelled) {
+        setStatus("已中断等待(后台推理可能仍在进行)");
+        return;
+      }
       await invoke("apply_subtitle_segments", { segments: r.segments, offsetTicks: 0 });
       await load();
       await onRefresh();
       setStatus(`完成(${r.engine}):${r.segments.length} 段`);
     } catch (e) {
       setStatus(`失败: ${e}`);
+    } finally {
+      setTranscribing(false);
+    }
+  }
+
+  /// 取消识别:放弃等待(whisper-rs 无中断 API,后台推理跑完丢弃)。
+  async function onCancelAsr() {
+    try {
+      await invoke("transcribe_cancel");
+    } catch {
+      /* 忽略 */
     }
   }
 
@@ -361,14 +390,35 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
         </label>
       </fieldset>
 
+      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", fontSize: 11 }}>
+        <span style={{ color: "var(--text-dim)" }}>模型</span>
+        <select className="ti" value={selModel} onChange={(e) => setSelModel(e.target.value)} title="识别用模型(仅已下载的模型)">
+          {models.filter((m) => m.downloaded).map((m) => (
+            <option key={m.id} value={m.id}>{m.name}</option>
+          ))}
+          {models.every((m) => !m.downloaded) && <option value="">(未下载任何模型)</option>}
+        </select>
+        <span style={{ color: "var(--text-dim)" }}>语言</span>
+        <select className="ti" value={lang} onChange={(e) => setLang(e.target.value)} title="识别语言(auto = 自动检测)">
+          {[["auto", "自动检测"], ["zh", "中文"], ["en", "英语"], ["ja", "日语"], ["ko", "韩语"], ["fr", "法语"], ["de", "德语"], ["es", "西班牙语"], ["ru", "俄语"]].map(([v, n]) => (
+            <option key={v} value={v}>{n}</option>
+          ))}
+        </select>
+      </div>
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
         <button
           className="btn"
           title="使用已下载模型识别语音,生成字幕"
           onClick={onAsr}
+          disabled={transcribing}
         >
           AI 识别字幕
         </button>
+        {transcribing && (
+          <button className="btn" title="放弃等待(后台推理可能仍在进行)" onClick={onCancelAsr}>
+            取消
+          </button>
+        )}
         <button className="btn" onClick={onImportSrt}>导入 SRT</button>
         <button className="btn" onClick={onExportSrt}>导出 SRT</button>
         <button className="btn" onClick={onImportAss}>导入 ASS</button>

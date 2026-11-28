@@ -16,7 +16,7 @@ test("缺引擎时自动安装并完成识别", async ({ page }) => {
   // 引擎已内置:不再出现「缺引擎」提示;AI 模型区只显示 ASR 模型
   await expect(page.getByText("语音识别引擎未就绪")).toHaveCount(0);
   await expect(page.getByText("缺引擎")).toHaveCount(0);
-  await expect(page.getByText("Whisper base")).toBeVisible();
+  await expect(page.getByText("Whisper base 147MB")).toBeVisible();
 
   // 点 AI 识别 → mock 完成识别(生成字幕)
   await page.getByRole("button", { name: "AI 识别字幕" }).click();

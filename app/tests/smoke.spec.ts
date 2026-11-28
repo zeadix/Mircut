@@ -90,7 +90,7 @@ test("冒烟:AI 面板(模型管理/抠像/音色)", async ({ page }) => {
   const subPanel = page.locator('[data-panel="subtitle"]');
   await expect(subPanel).toBeVisible();
   await expect(subPanel.getByText("AI 模型")).toBeVisible();
-  await expect(subPanel.getByText("Whisper base")).toBeVisible();
+  await expect(subPanel.getByText("Whisper base 147MB")).toBeVisible();
   await expect(subPanel.getByRole("button", { name: "下载" }).first()).toBeVisible();
 
   // 2. 右栏属性:视频块 = AI 抠像 + 简单音频区(音量/时差;高级音频项隐藏);

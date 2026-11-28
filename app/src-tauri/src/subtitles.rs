@@ -9,24 +9,42 @@ use veditor_ai::Transcriber;
 pub(crate) struct AsrResult {
     segments: Vec<veditor_ai::TranscriptSegment>,
     engine: String,
+    /// true = 用户取消等待(推理可能仍在后台进行,结果丢弃)。
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 /// 识别单个媒体文件(whisper 优先,降级静音切分)。
 /// progress = whisper 进度通道(0-100;仅进程内引擎支持,外部 CLI/静音切分忽略)。
+/// model = 用户所选模型文件(必须存在;None = 缺省顺序 small→base)。
+/// language = 识别语言(whisper 语言代码;None = auto)。
 fn transcribe_media(
     media: &std::path::Path,
     progress: Option<std::sync::mpsc::Sender<i32>>,
+    model_id: Option<String>,
+    language: Option<String>,
 ) -> Result<AsrResult, String> {
     let models_dir =
         std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".veditor/models");
-    let model = ["ggml-small.bin", "ggml-base.bin"]
-        .iter()
-        .map(|n| models_dir.join(n))
-        .find(|p| p.exists());
+    let model = match model_id {
+        Some(id) => {
+            let p = models_dir.join(&id);
+            if !p.exists() {
+                return Err(format!("所选模型不存在: {}", id));
+            }
+            Some(p)
+        }
+        None => ["ggml-small.bin", "ggml-base.bin"]
+            .iter()
+            .map(|n| models_dir.join(n))
+            .find(|p| p.exists()),
+    };
+    let lang = language.unwrap_or_else(|| "auto".into());
     // 优先内置引擎(whisper-rs 进程内推理,模型即用);再退回外部 whisper-cli;最后静音切分
     let engine;
     let segments = if let Some(model) = &model {
         let mut emb = veditor_ai::embedded::WhisperEmbedded::new(model);
+        emb.language = lang.clone();
         match match progress {
             Some(tx) => emb.transcribe_with_progress(media, tx),
             None => emb.transcribe(media),
@@ -38,7 +56,9 @@ fn transcribe_media(
             Err(e) => {
                 eprintln!("内置引擎识别失败,尝试外部 whisper-cli: {e}");
                 if let Some(cli) = crate::config::resolve_whisper_cli() {
-                    let mut w = veditor_ai::WhisperCli::new(model).with_cli_path(cli);
+                    let mut w = veditor_ai::WhisperCli::new(model)
+                        .with_cli_path(cli);
+                    w.language = lang.clone();
                     match w.transcribe(media) {
                         Ok(s) => {
                             engine = "whisper-cli".into();
@@ -62,24 +82,46 @@ fn transcribe_media(
         engine = "silence".into();
         sil.transcribe(media).map_err(|e| e.to_string())?
     };
-    Ok(AsrResult { segments, engine })
+    Ok(AsrResult { segments, engine, cancelled: false })
+}
+
+/// 取消标记(单会话单任务;true = 用户要求放弃等待)。
+static ASR_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 取消识别:放弃等待(whisper-rs 0.14 无中断 API,推理任务转后台跑完丢弃)。
+#[tauri::command]
+pub(crate) fn transcribe_cancel() -> bool {
+    ASR_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+    true
 }
 
 #[tauri::command(async)]
 pub(crate) async fn transcribe(
     path: String,
+    model_id: Option<String>,
+    language: Option<String>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AsrResult, String> {
+    use std::sync::atomic::Ordering;
     use tauri::Emitter;
     let _ = state;
+    ASR_CANCEL.store(false, Ordering::SeqCst);
     // 推理放阻塞线程池;whisper 进度(0-100)经通道转发为 Tauri 事件
     let (tx, rx) = std::sync::mpsc::channel::<i32>();
     let p = path.clone();
     let task = tauri::async_runtime::spawn_blocking(move || {
-        transcribe_media(std::path::Path::new(&p), Some(tx))
+        transcribe_media(std::path::Path::new(&p), Some(tx), model_id, language)
     });
     loop {
+        if ASR_CANCEL.load(Ordering::SeqCst) {
+            // 放弃等待:任务脱离(spawn_blocking 继续跑完,结果随通道关闭丢弃)
+            return Ok(AsrResult {
+                segments: Vec::new(),
+                engine: "cancelled".into(),
+                cancelled: true,
+            });
+        }
         match rx.recv_timeout(std::time::Duration::from_millis(60)) {
             Ok(percent) => {
                 let _ = app.emit("transcribe-progress", serde_json::json!({ "percent": percent }));
@@ -197,7 +239,7 @@ fn build_timeline_mixdown(state: &State<'_, AppState>) -> Result<PathBuf, String
 #[tauri::command(async)]
 pub(crate) fn transcribe_timeline(state: State<'_, AppState>) -> Result<AsrResult, String> {
     let wav = build_timeline_mixdown(&state)?;
-    let r = transcribe_media(&wav, None)?;
+    let r = transcribe_media(&wav, None, None, None)?;
     let _ = std::fs::remove_file(wav);
     Ok(r)
 }
