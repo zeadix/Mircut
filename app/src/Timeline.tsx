@@ -428,6 +428,8 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
   const [ghost, setGhost] = useState<{ clipId: string; start: number; duration: number; trackIdx: number; laneOff: number; h: number } | null>(null);
   const [trimHint, setTrimHint] = useState<{ clipId: string; edge: "left" | "right"; newStart: number; newDuration: number; srcIn: number; srcOut: number; x: number; y: number } | null>(null);
   const [hoverEdge, setHoverEdge] = useState<"left" | "right" | null>(null);
+  const [hoverPlayhead, setHoverPlayhead] = useState(false);
+  /// 悬停在播放头 6px 触发区(光标反馈)
   const [dropHint, setDropHint] = useState<{ x: number; y: number; w: number; h: number; newLayer: boolean; kind: "video" | "audio" } | null>(null);
   const reorderFrom = useRef<number | null>(null);
   /// 重排 drop 是否已执行(dragend 兜底:drop 不触发时用缓存插入位补执行)。
@@ -2063,6 +2065,8 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
     }
     if (!d) {
       const t = ticksFromClientX(e.clientX);
+      const nearHead = Math.abs(t - playheadRef.current) * pxPerTick <= 3;
+      setHoverPlayhead((prev) => (prev === nearHead ? prev : nearHead));
       const hit = hitTest(t, e.clientX, e.clientY);
       setHoverEdge(hit?.edge === "left" || hit?.edge === "right" ? hit.edge : null);
 
@@ -3039,7 +3043,9 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
                       : "ew-resize"
                     : hoverEdge
                       ? "ew-resize"
-                      : hoveredClipId
+                      : hoverPlayhead
+                        ? "col-resize"
+                        : hoveredClipId
                         ? "grab"
                         : undefined,
               }}
