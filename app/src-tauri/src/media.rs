@@ -5,6 +5,7 @@ use crate::state::AppState;
 use crate::util::{base64_encode, uuid_of};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use tauri::Manager;
 use tauri::State;
 use veditor_ai::Transcriber;
 use veditor_core::{AddClip, Asset, SetAssetMeta, TagAsset, TrackKind};
@@ -86,9 +87,40 @@ impl PreviewFx {
 }
 
 /// 层帧预览:fx(抠像/调色/LUT)直接烧进帧,预览即所见;输出 PNG(抠像保留 alpha)。
+/// 命令层 = 代理解析 + 懒生成触发;帧生成核心在 render_preview_frame(可测)。
 #[tauri::command(async)]
-pub(crate) fn preview_asset_frame(path: String, secs: f64, fx: Option<PreviewFx>) -> SeekResult {
+pub(crate) fn preview_asset_frame(
+    path: String,
+    secs: f64,
+    fx: Option<PreviewFx>,
+    asset_id: Option<String>,
+    app: tauri::AppHandle,
+) -> SeekResult {
     let fx = fx.unwrap_or_default();
+    let source = asset_id
+        .as_deref()
+        .and_then(|aid| resolve_proxy_source(&app, aid, &path))
+        .unwrap_or_else(|| path.clone());
+    render_preview_frame(path, source, secs, fx)
+}
+
+/// 代理解析:代理存在 → 返回其路径;否则触发懒生成并回退原片。
+fn resolve_proxy_source(
+    app: &tauri::AppHandle,
+    asset_id: &str,
+    original: &str,
+) -> Option<String> {
+    let proxy = std::env::temp_dir().join(format!("veditor-media-cache/proxy_{asset_id}.mp4"));
+    if proxy.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        Some(proxy.to_string_lossy().into_owned())
+    } else {
+        spawn_lazy_proxy(app.clone(), asset_id.to_string(), original.to_string());
+        None
+    }
+}
+
+/// 帧生成核心:缓存键取 original_path(代理/原片产物共享);解码用 source(代理优先)。
+pub(crate) fn render_preview_frame(original_path: String, source_path: String, secs: f64, fx: PreviewFx) -> SeekResult {
     let dir = std::env::temp_dir().join("veditor-render-cache/asset");
     let _ = std::fs::create_dir_all(&dir);
     // 文件名含路径哈希 + fx 签名:多层同刻并行写互不覆盖,fx 变化不串缓存
@@ -96,7 +128,7 @@ pub(crate) fn preview_asset_frame(path: String, secs: f64, fx: Option<PreviewFx>
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         let mut h = DefaultHasher::new();
-        path.hash(&mut h);
+        original_path.hash(&mut h);
         fx.signature().hash(&mut h);
         h.finish()
     };
@@ -138,6 +170,8 @@ pub(crate) fn preview_asset_frame(path: String, secs: f64, fx: Option<PreviewFx>
         };
     }
     let mut source = secs;
+    // 有界并发:全局 3 槽位(多图层同时取帧/刮擦风暴不再无限 fork ffmpeg)
+    let _slot = FrameSlotGuard::acquire();
     let result = (|| {
         for _ in 0..4 {
             let mut cmd = std::process::Command::new("ffmpeg");
@@ -147,7 +181,7 @@ pub(crate) fn preview_asset_frame(path: String, secs: f64, fx: Option<PreviewFx>
                 "-ss",
                 &format!("{source:.3}"),
                 "-i",
-                &path,
+                &source_path,
                 "-frames:v",
                 "1",
                 "-vf",
@@ -231,6 +265,91 @@ fn frame_inflight_release(key: &str) {
     static INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let set = INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
     set.lock().unwrap().remove(key);
+}
+
+/// 取帧槽位(全局 3 个):Rust 侧限流,超出则排队等待。
+struct FrameSlotGuard;
+impl FrameSlotGuard {
+    fn acquire() -> Self {
+        use std::sync::{Condvar, Mutex, OnceLock};
+        struct Slots(Mutex<usize>, Condvar);
+        static SLOTS: OnceLock<Slots> = OnceLock::new();
+        let s = SLOTS.get_or_init(|| Slots(Mutex::new(0), Condvar::new()));
+        let mut n = s.0.lock().unwrap();
+        while *n >= 3 {
+            n = s.1.wait(n).unwrap();
+        }
+        *n += 1;
+        Self
+    }
+}
+impl Drop for FrameSlotGuard {
+    fn drop(&mut self) {
+        use std::sync::{Condvar, Mutex, OnceLock};
+        struct Slots(Mutex<usize>, Condvar);
+        static SLOTS: OnceLock<Slots> = OnceLock::new();
+        let s = SLOTS.get_or_init(|| Slots(Mutex::new(0), Condvar::new()));
+        *s.0.lock().unwrap() -= 1;
+        s.1.notify_one();
+    }
+}
+
+/// 懒生成代理:首个预览请求触发;全局串行(一次转码一个);失败进会话黑名单不重试。
+fn spawn_lazy_proxy(app: tauri::AppHandle, asset_id: String, source: String) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static QUEUED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    static FAILED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    static GEN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    {
+        let failed = FAILED.get_or_init(|| Mutex::new(HashSet::new()));
+        if failed.lock().unwrap().contains(&asset_id) {
+            return;
+        }
+        let mut q = QUEUED.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap();
+        if q.contains(&asset_id) {
+            return;
+        }
+        q.insert(asset_id.clone());
+    }
+    std::thread::spawn(move || {
+        // 串行:一次只转码一个代理(后台线程,不占 tokio worker)
+        let gen = GEN_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let out = std::env::temp_dir().join(format!("veditor-media-cache/proxy_{asset_id}.mp4"));
+        let spec = veditor_media::ProxySpec {
+            source: PathBuf::from(&source),
+            out_path: out,
+            max_edge: 720,
+        };
+        let r = veditor_media::make_proxy(&spec);
+        drop(gen);
+        QUEUED
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap()
+            .remove(&asset_id);
+        match r {
+            Ok(p) => {
+                let st = app.state::<AppState>();
+                let mut inner = st.inner.lock().unwrap();
+                inner.ensure();
+                if let Some(rn) = inner.renderer.as_mut() {
+                    rn.set_proxy(&asset_id, p.clone());
+                }
+                if let Some(rt) = inner.realtime.as_mut() {
+                    rt.set_proxy(&asset_id, p);
+                }
+            }
+            Err(_) => {
+                // 音频素材/坏文件:会话内不再重试
+                FAILED
+                    .get_or_init(|| Mutex::new(HashSet::new()))
+                    .lock()
+                    .unwrap()
+                    .insert(asset_id);
+            }
+        }
+    });
 }
 
 #[tauri::command(async)]

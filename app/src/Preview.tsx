@@ -188,6 +188,8 @@ function karaokeOf(l: { text?: { karaoke_color?: string | null } }): string | nu
 interface Layer {
   clipId: string;
   path: string;
+  /// 素材 id(后端据此代理优先取帧/懒生成代理)。
+  assetId: string;
   secs: number;
   blockProgress?: number;
   rect: FxRect;
@@ -527,6 +529,7 @@ const [url, setUrl] = useState<string | null>(null);
       return {
         clipId: c.id,
         path: asset.path,
+        assetId: c.asset.asset_id,
         secs: Math.max(0, Math.min(rawSecs, asset.duration_secs - 0.05)),
         /// 块内已播放比例(卡拉OK逐字变色用;文字块 speed=0 定格)。
         blockProgress: c.duration > 0 ? Math.min(1, Math.max(0, tLocalTicks / c.duration)) : 0,
@@ -651,7 +654,7 @@ const [url, setUrl] = useState<string | null>(null);
           const sharedKey = `${l.path}|${l.fxSig}|${bucket}`;
           let shared = sharedFrameFetches.get(sharedKey);
           if (!shared) {
-            shared = invoke<SeekResp>("preview_asset_frame", { path: l.path, secs, fx: l.fx })
+            shared = invoke<SeekResp>("preview_asset_frame", { path: l.path, secs, fx: l.fx, assetId: l.assetId })
               .then((r: SeekResp) => {
                 sharedFrameFetches.delete(sharedKey);
                 return r.jpeg_path ?? null;
@@ -696,9 +699,14 @@ const [url, setUrl] = useState<string | null>(null);
             const ahead = l.secs + step * i;
             const bucket = Math.round(ahead * 20);
             if (cachedFrame(`${l.path}|${l.fxSig}`, bucket)) continue;
-            void invoke<SeekResp>("preview_asset_frame", { path: l.path, secs: ahead, fx: l.fx })
+            void invoke<SeekResp>("preview_asset_frame", { path: l.path, secs: ahead, fx: l.fx, assetId: l.assetId })
               .then((r: SeekResp) => {
-                if (r.jpeg_path) putFrame(`${l.path}|${l.fxSig}`, bucket, frameUrl(r.jpeg_path));
+                if (r.jpeg_path) {
+                  const url = frameUrl(r.jpeg_path);
+                  putFrame(`${l.path}|${l.fxSig}`, bucket, url);
+                  const img = new Image(); // 解码预热:上屏即显,不等解码
+                  img.src = url;
+                }
               })
               .catch(() => {});
           }

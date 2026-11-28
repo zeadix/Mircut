@@ -904,7 +904,6 @@ export default function App() {
         .genThumbnails(path, 4)
         .then((r) => setThumbs((prev) => ({ ...prev, [asset.id]: r.files[0] ?? "" })))
         .catch(() => {});
-      api.makeProxy(path, asset.id).catch(() => {});
       setStatus(`已导入 ${f.name}`);
     }
     await refresh();
@@ -925,8 +924,7 @@ export default function App() {
             }
           })
           .catch(() => {});
-        api.makeProxy(path, asset.id).catch(() => {});
-        if (asset.has_audio) {
+          if (asset.has_audio) {
           api.genWaveform(path)
             .then((w) => setWaveforms((prev) => ({ ...prev, [asset.id]: w.peaks })))
             .catch(() => {});
