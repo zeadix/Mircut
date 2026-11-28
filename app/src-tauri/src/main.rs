@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
+mod cache;
 mod config;
 mod diag;
 mod export;
@@ -612,6 +613,11 @@ fn main() {
             }
         })
         .setup(|app| {
+            // 缓存清扫:启动后台线程(延迟 5s 不抢启动);预览帧每 300 次生成再触发
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                cache::sweep_caches();
+            });
             // 诊断:VEDITOR_AUTO_CLICK=1 时 5 秒后通知前端模拟点击风暴
             if std::env::var("VEDITOR_AUTO_CLICK").is_ok() {
                 let handle = app.handle().clone();

@@ -6,6 +6,7 @@ use crate::util::{base64_encode, uuid_of};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::Manager;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::State;
 use veditor_ai::Transcriber;
 use veditor_core::{AddClip, Asset, SetAssetMeta, TagAsset, TrackKind};
@@ -120,6 +121,8 @@ fn resolve_proxy_source(
 }
 
 /// 帧生成核心:缓存键取 original_path(代理/原片产物共享);解码用 source(代理优先)。
+static FRAME_GEN: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn render_preview_frame(original_path: String, source_path: String, secs: f64, fx: PreviewFx) -> SeekResult {
     let dir = std::env::temp_dir().join("veditor-render-cache/asset");
     let _ = std::fs::create_dir_all(&dir);
@@ -172,6 +175,12 @@ pub(crate) fn render_preview_frame(original_path: String, source_path: String, s
     let mut source = secs;
     // 有界并发:全局 3 槽位(多图层同时取帧/刮擦风暴不再无限 fork ffmpeg)
     let _slot = FrameSlotGuard::acquire();
+    // 缓存治理:每 300 次生成触发一次帧目录清扫(启动时另有全量清扫)
+    let gen_n = FRAME_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if gen_n % 300 == 0 {
+        let dir = std::env::temp_dir().join("veditor-render-cache");
+        std::thread::spawn(move || crate::cache::sweep_dir(&dir, crate::cache::FRAMES_BUDGET));
+    }
     let result = (|| {
         for _ in 0..4 {
             let mut cmd = std::process::Command::new("ffmpeg");
