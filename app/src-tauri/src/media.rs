@@ -241,12 +241,13 @@ pub(crate) fn render_preview_frame(
     result
 }
 
+/// 在途帧集合(claim/release 必须共享同一份;函数内 static 会是两份独立集合)。
+static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
 /// 在途帧生成标记:返回 None = 命中他人产物(直接用);Some = 已认领(调用方负责 release)。
 fn frame_inflight_claim(key: &str, out_path: &std::path::Path) -> Option<()> {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-    static INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let set = INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    let set = INFLIGHT.get_or_init(Default::default);
     let started = std::time::Instant::now();
     loop {
         {
@@ -270,24 +271,27 @@ fn frame_inflight_claim(key: &str, out_path: &std::path::Path) -> Option<()> {
 }
 
 fn frame_inflight_release(key: &str) {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-    static INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let set = INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    let set = INFLIGHT.get_or_init(Default::default);
     set.lock().unwrap().remove(key);
 }
 
 /// 取帧槽位(全局 3 个):Rust 侧限流,超出则排队等待。
+/// 槽位计数器必须模块级单例(acquire/Drop 各自 static 会是两份独立计数,Drop 必下溢)。
+#[derive(Default)]
+struct FrameSlots {
+    busy: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+static FRAME_SLOTS: std::sync::OnceLock<FrameSlots> = std::sync::OnceLock::new();
+const FRAME_SLOT_LIMIT: usize = 3;
+
 struct FrameSlotGuard;
 impl FrameSlotGuard {
     fn acquire() -> Self {
-        use std::sync::{Condvar, Mutex, OnceLock};
-        struct Slots(Mutex<usize>, Condvar);
-        static SLOTS: OnceLock<Slots> = OnceLock::new();
-        let s = SLOTS.get_or_init(|| Slots(Mutex::new(0), Condvar::new()));
-        let mut n = s.0.lock().unwrap();
-        while *n >= 3 {
-            n = s.1.wait(n).unwrap();
+        let s = FRAME_SLOTS.get_or_init(FrameSlots::default);
+        let mut n = s.busy.lock().unwrap();
+        while *n >= FRAME_SLOT_LIMIT {
+            n = s.cv.wait(n).unwrap();
         }
         *n += 1;
         Self
@@ -295,12 +299,9 @@ impl FrameSlotGuard {
 }
 impl Drop for FrameSlotGuard {
     fn drop(&mut self) {
-        use std::sync::{Condvar, Mutex, OnceLock};
-        struct Slots(Mutex<usize>, Condvar);
-        static SLOTS: OnceLock<Slots> = OnceLock::new();
-        let s = SLOTS.get_or_init(|| Slots(Mutex::new(0), Condvar::new()));
-        *s.0.lock().unwrap() -= 1;
-        s.1.notify_one();
+        let s = FRAME_SLOTS.get_or_init(FrameSlots::default);
+        *s.busy.lock().unwrap() -= 1;
+        s.cv.notify_one();
     }
 }
 
