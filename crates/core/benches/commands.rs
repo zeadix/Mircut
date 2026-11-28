@@ -33,6 +33,7 @@ fn bench_doc(n_clips: usize) -> Document {
         name: None,
         fps: None,
         tags: vec![],
+        size_bytes: 0,
     });
     for i in 0..n_clips {
         doc.clips.push(Clip {
@@ -48,6 +49,7 @@ fn bench_doc(n_clips: usize) -> Document {
             speed: 1.0,
             volume: 1.0,
             muted: false,
+            text: None,
             lane: None,
             fx: Default::default(),
         });
@@ -76,6 +78,7 @@ fn bench_command(c: &mut Criterion) {
                             speed: 1.0,
                             volume: 1.0,
                             muted: false,
+                            text: None,
                             lane: None,
                             fx: Default::default(),
                         },
@@ -116,6 +119,7 @@ fn bench_undo(c: &mut Criterion) {
                             speed: 1.0,
                             volume: 1.0,
                             muted: false,
+                            text: None,
                             lane: None,
                             fx: Default::default(),
                         },

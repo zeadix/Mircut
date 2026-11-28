@@ -372,7 +372,8 @@ pub(crate) fn detect_encoders() -> DetectedEncoders {
         .map(|h| h.join().unwrap_or_else(|_| ("?".into(), false)))
         .collect();
     cache_put(&results);
-    let (usable, unavailable): (Vec<(String, bool)>, Vec<(String, bool)>) =
+    type EncStatus = (String, bool);
+    let (usable, unavailable): (Vec<EncStatus>, Vec<EncStatus>) =
         results.into_iter().partition(|(_, ok)| *ok);
     let is_hw = |id: &str| {
         id.ends_with("nvenc") || id.ends_with("qsv") || id.ends_with("vaapi") || id.ends_with("amf")

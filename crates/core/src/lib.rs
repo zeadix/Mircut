@@ -115,7 +115,8 @@ pub struct TextClipData {
     #[serde(default)]
     pub shadow: bool,
     #[serde(default)]
-    pub bg_color: Option<String>,    /// 卡拉OK高亮色(Some = 开启逐字变色效果)。
+    pub bg_color: Option<String>,
+    /// 卡拉OK高亮色(Some = 开启逐字变色效果)。
     #[serde(default)]
     pub karaoke_color: Option<String>,
 
@@ -681,7 +682,7 @@ impl Command for RemoveAsset {
         if let Some(a) = self.removed_asset.take() {
             doc.assets.push(a);
         }
-        doc.clips.extend(self.removed_clips.drain(..));
+        doc.clips.append(&mut self.removed_clips);
     }
 }
 
@@ -715,7 +716,12 @@ pub struct SetMarker {
 
 impl SetMarker {
     pub fn new(t: Ticks, label: Option<String>, color: Option<String>) -> Self {
-        Self { t, label, color, old: None }
+        Self {
+            t,
+            label,
+            color,
+            old: None,
+        }
     }
 }
 

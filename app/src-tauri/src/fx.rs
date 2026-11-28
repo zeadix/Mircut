@@ -465,18 +465,20 @@ pub(crate) fn article_to_video(text: String, state: State<'_, AppState>) -> Resu
                 size_bytes: 0,
             });
         }
-        let mut fx = veditor_core::ClipFx::default();
-        fx.rect = Some(veditor_core::FxRect {
-            x: 0.5,
-            y: 0.5,
-            w: 0.8,
-            h: (64.0f64 / 1080.0).clamp(0.02, 0.9),
-            stretch: false,
-        });
-        fx.enter = Some(veditor_core::ClipAnim {
-            kind: veditor_core::ClipAnimKind::Fade,
-            dur_secs: 0.5,
-        });
+        let fx = veditor_core::ClipFx {
+            rect: Some(veditor_core::FxRect {
+                x: 0.5,
+                y: 0.5,
+                w: 0.8,
+                h: (64.0f64 / 1080.0).clamp(0.02, 0.9),
+                stretch: false,
+            }),
+            enter: Some(veditor_core::ClipAnim {
+                kind: veditor_core::ClipAnimKind::Fade,
+                dur_secs: 0.5,
+            }),
+            ..Default::default()
+        };
         cmds.push(Box::new(veditor_core::AddClip {
             clip: veditor_core::Clip {
                 id: format!("art{}", uuid_of(&format!("{}-{}", i, cursor))),

@@ -5,8 +5,8 @@ use crate::state::AppState;
 use crate::util::{base64_encode, uuid_of};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tauri::Manager;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tauri::Manager;
 use tauri::State;
 use veditor_ai::Transcriber;
 use veditor_core::{AddClip, Asset, SetAssetMeta, TagAsset, TrackKind};
@@ -106,11 +106,7 @@ pub(crate) fn preview_asset_frame(
 }
 
 /// 代理解析:代理存在 → 返回其路径;否则触发懒生成并回退原片。
-fn resolve_proxy_source(
-    app: &tauri::AppHandle,
-    asset_id: &str,
-    original: &str,
-) -> Option<String> {
+fn resolve_proxy_source(app: &tauri::AppHandle, asset_id: &str, original: &str) -> Option<String> {
     let proxy = std::env::temp_dir().join(format!("veditor-media-cache/proxy_{asset_id}.mp4"));
     if proxy.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         Some(proxy.to_string_lossy().into_owned())
@@ -123,7 +119,12 @@ fn resolve_proxy_source(
 /// 帧生成核心:缓存键取 original_path(代理/原片产物共享);解码用 source(代理优先)。
 static FRAME_GEN: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn render_preview_frame(original_path: String, source_path: String, secs: f64, fx: PreviewFx) -> SeekResult {
+pub(crate) fn render_preview_frame(
+    original_path: String,
+    source_path: String,
+    secs: f64,
+    fx: PreviewFx,
+) -> SeekResult {
     let dir = std::env::temp_dir().join("veditor-render-cache/asset");
     let _ = std::fs::create_dir_all(&dir);
     // 文件名含路径哈希 + fx 签名:多层同刻并行写互不覆盖,fx 变化不串缓存
@@ -177,7 +178,7 @@ pub(crate) fn render_preview_frame(original_path: String, source_path: String, s
     let _slot = FrameSlotGuard::acquire();
     // 缓存治理:每 300 次生成触发一次帧目录清扫(启动时另有全量清扫)
     let gen_n = FRAME_GEN.fetch_add(1, Ordering::Relaxed) + 1;
-    if gen_n % 300 == 0 {
+    if gen_n.is_multiple_of(300) {
         let dir = std::env::temp_dir().join("veditor-render-cache");
         std::thread::spawn(move || crate::cache::sweep_dir(&dir, crate::cache::FRAMES_BUDGET));
     }
@@ -315,7 +316,10 @@ fn spawn_lazy_proxy(app: tauri::AppHandle, asset_id: String, source: String) {
         if failed.lock().unwrap().contains(&asset_id) {
             return;
         }
-        let mut q = QUEUED.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap();
+        let mut q = QUEUED
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap();
         if q.contains(&asset_id) {
             return;
         }

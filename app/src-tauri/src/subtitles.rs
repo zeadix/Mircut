@@ -56,8 +56,7 @@ fn transcribe_media(
             Err(e) => {
                 eprintln!("内置引擎识别失败,尝试外部 whisper-cli: {e}");
                 if let Some(cli) = crate::config::resolve_whisper_cli() {
-                    let mut w = veditor_ai::WhisperCli::new(model)
-                        .with_cli_path(cli);
+                    let mut w = veditor_ai::WhisperCli::new(model).with_cli_path(cli);
                     w.language = lang.clone();
                     match w.transcribe(media) {
                         Ok(s) => {
@@ -82,7 +81,11 @@ fn transcribe_media(
         engine = "silence".into();
         sil.transcribe(media).map_err(|e| e.to_string())?
     };
-    Ok(AsrResult { segments, engine, cancelled: false })
+    Ok(AsrResult {
+        segments,
+        engine,
+        cancelled: false,
+    })
 }
 
 /// 取消标记(单会话单任务;true = 用户要求放弃等待)。
@@ -124,7 +127,10 @@ pub(crate) async fn transcribe(
         }
         match rx.recv_timeout(std::time::Duration::from_millis(60)) {
             Ok(percent) => {
-                let _ = app.emit("transcribe-progress", serde_json::json!({ "percent": percent }));
+                let _ = app.emit(
+                    "transcribe-progress",
+                    serde_json::json!({ "percent": percent }),
+                );
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // 识别仍在进行;Timeout 仅用于让出事件循环
@@ -132,9 +138,7 @@ pub(crate) async fn transcribe(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let r = task
-        .await
-        .map_err(|e| format!("识别任务失败: {e}"))??;
+    let r = task.await.map_err(|e| format!("识别任务失败: {e}"))??;
     let _ = app.emit("transcribe-progress", serde_json::json!({ "percent": 100 }));
     Ok(r)
 }
@@ -164,7 +168,7 @@ fn build_timeline_mixdown(state: &State<'_, AppState>) -> Result<PathBuf, String
                 continue;
             }
             let start_ms = ((c.start as f64 / tps) * 1000.0).round() as i64;
-            items.push((a.path.clone(), start_ms, c.asset.source_in as f64, dur_secs));
+            items.push((a.path.clone(), start_ms, c.asset.source_in, dur_secs));
         }
         if items.is_empty() {
             return Err("时间线上没有含音频的片段".into());

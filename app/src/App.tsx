@@ -327,6 +327,8 @@ const panelComponents: Record<string, () => ReactElement> = {
             playheadTicks={useEditor((st) => st.playhead)}
             playing={c.playing}
             livePlayheadRef={c.playheadRef}
+            onUndoRedo={{ undo: c.onUndo, redo: c.onRedo }}
+            onEditOps={{ split: c.onSplit, remove: c.onRemove }}
             onSeek={c.setPlayhead}
             onClipClick={c.onClipClick}
             onSelectMany={c.selectMany}
@@ -1963,7 +1965,7 @@ export default function App() {
       assetPreview, status, fps, dragKind, dragAssetId, alignEdges, tcDraft,
       autoSelect, editMode, snapOn, doc?.timebase,
       setPlayhead, clearAssetPreview, onImportFiles, onPickFolder, addToTimeline,
-      onSplit, onRemove, onBatchRemove, onBatchAudio, onClipAction, onClipMove,
+      onSplit, onRemove, onUndo, onRedo, onBatchRemove, onBatchAudio, onClipAction, onClipMove,
       onClipClick, onRemoveMarker, onImportPack, onApplyPackItem, onDropPackItem,
       onStickerMove, onMoveClips, onRollEdit, onSetAudioFade, onSetVolumeKeyframe,
       onClipTrim, onDuplicateClip, onSetRect, onRenameTrack, onRemoveTrack,

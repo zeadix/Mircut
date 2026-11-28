@@ -1,3 +1,4 @@
+#![allow(clippy::field_reassign_with_default)] // 惯用写法:Default 后逐字段配置(大量测试/迁移代码)
 //! VEditor 导出层:文档模型到 FFmpeg 滤镜图/命令行的编译器、导出队列。M2 实现队列。
 
 use anyhow::{ensure, Context, Result};
@@ -949,7 +950,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
         let text_enabled_here = |c: &veditor_core::Clip| {
             c.text.is_some() && doc.track(vt).is_some_and(|tr| clip_type_enabled(tr, c))
         };
-        if !clips.is_empty() || doc.clips.iter().any(|c| text_enabled_here(c)) {
+        if !clips.is_empty() || doc.clips.iter().any(text_enabled_here) {
             let mut chain_parts: Vec<String> = Vec::new();
             for (i, c) in clips.iter().enumerate() {
                 let input_idx = input_of(&c.id);
@@ -1054,7 +1055,9 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
             let has_text_only = clips.is_empty()
                 && doc.clips.iter().any(|c| {
                     c.text.is_some()
-                        && doc.track(&c.track_id).is_some_and(|tr| clip_type_enabled(tr, c))
+                        && doc
+                            .track(&c.track_id)
+                            .is_some_and(|tr| clip_type_enabled(tr, c))
                 });
             let use_overlay = has_text_only
                 || (clips.len() > 1 && !doc.transitions.is_empty())
@@ -1767,7 +1770,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
             0.5,
             0.5,
             0.8,
-            (tc.font_size as f64 / 1080.0).clamp(0.02, 0.9),
+            (tc.font_size / 1080.0).clamp(0.02, 0.9),
         ));
         let rw_px = (rw * params.width as f64).round().max(8.0) as u32;
         let rh_px = (rh * params.height as f64).round().max(8.0) as u32;
@@ -1945,7 +1948,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                 0.5,
                 0.5,
                 0.8,
-                (tc.font_size as f64 / 1080.0).clamp(0.02, 0.9),
+                (tc.font_size / 1080.0).clamp(0.02, 0.9),
             ));
             text_draws.push(TextDraw {
                 start: doc.timebase.secs(c.start),
@@ -2037,14 +2040,27 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                 let y0 = format!("h*{:.3}-text_h/2", td.y * params.height as f64);
                 let font_px = ((td.font_size) * (params.height as f64 / 1080.0)).round() as u32;
                 let font_opt = drawtext_font_opt(td.font, td.bold, td.italic);
-                let border_sub = td.outline.as_deref().map(|o| o.trim_start_matches('#')).unwrap_or("black");
+                let border_sub = td
+                    .outline
+                    .map(|o| o.trim_start_matches('#'))
+                    .unwrap_or("black");
                 for i in 0..n {
                     let t0 = start + char_dur * i as f64;
-                    let t1 = if i + 1 == n { end } else { start + char_dur * (i + 1) as f64 };
+                    let t1 = if i + 1 == n {
+                        end
+                    } else {
+                        start + char_dur * (i + 1) as f64
+                    };
                     let read: String = chars[..=i].iter().collect();
-                    let read = read.replace('\\', "\\\\").replace(':', "\\:").replace("'", "\\'");
+                    let read = read
+                        .replace('\\', "\\\\")
+                        .replace(':', "\\:")
+                        .replace("'", "\\'");
                     let unread: String = chars[i + 1..].iter().collect();
-                    let unread = unread.replace('\\', "\\\\").replace(':', "\\:").replace("'", "\\'");
+                    let unread = unread
+                        .replace('\\', "\\\\")
+                        .replace(':', "\\:")
+                        .replace("'", "\\'");
                     let win = format!("enable='between(t,{t0:.3},{t1:.3})'");
                     let sep = if first { "" } else { "," };
                     first = false;
@@ -2458,7 +2474,11 @@ pub fn run_export_tracked(
         let _ = std::fs::remove_file(&part_path);
         anyhow::bail!("已取消");
     }
-    let ok = status.success() && std::path::Path::new(&part_path).metadata().map(|m| m.len() > 0).unwrap_or(false);
+    let ok = status.success()
+        && std::path::Path::new(&part_path)
+            .metadata()
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
     if !ok {
         let _ = std::fs::remove_file(&part_path);
         ensure!(

@@ -219,11 +219,10 @@ async fn download_update(app: tauri::AppHandle, url: String) -> Result<String, S
             if n == 0 {
                 break;
             }
-            file.write_all(&buf[..n])
-                .map_err(|e| {
-                    let _ = std::fs::remove_file(&part);
-                    format!("写入失败: {e}")
-                })?;
+            file.write_all(&buf[..n]).map_err(|e| {
+                let _ = std::fs::remove_file(&part);
+                format!("写入失败: {e}")
+            })?;
             received += n as u64;
             if let Some(total) = total {
                 let pct = (received as f64 / total as f64 * 100.0).round() as i64;
@@ -307,7 +306,10 @@ use state::AppState;
 use state::Inner;
 use std::path::PathBuf;
 #[allow(unused_imports)]
-use util::{base64_encode, chrono_like_now, log_js_error, percent_decode, ping, read_text_file, uuid_of, write_text_file};
+use util::{
+    base64_encode, chrono_like_now, log_js_error, percent_decode, ping, read_text_file, uuid_of,
+    write_text_file,
+};
 #[allow(unused_imports)]
 use veditor_core::{
     AddClip, AddMarker, AddTrack, Asset, AssetRef, Clip, ClipFx, Command, Document, Marker,
@@ -547,6 +549,7 @@ fn main() {
             set_transition,
             remove_transition,
             transcribe,
+            transcribe_cancel,
             transcribe_timeline,
             apply_subtitle_segments,
             get_subtitles,

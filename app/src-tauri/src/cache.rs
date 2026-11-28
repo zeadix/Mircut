@@ -84,7 +84,10 @@ fn remove_empty_subdirs(dir: &std::path::Path) {
         let p = e.path();
         if p.is_dir() {
             remove_empty_subdirs(&p);
-            if std::fs::read_dir(&p).map(|mut d| d.next().is_none()).unwrap_or(false) {
+            if std::fs::read_dir(&p)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false)
+            {
                 let _ = std::fs::remove_dir(&p);
             }
         }
@@ -122,7 +125,13 @@ mod tests {
         ];
         let victims = evict_to_budget(entries, 500);
         // 总量 1200,预算 500 → 淘汰最旧的 /a(600)后剩 600 仍超 → 再淘汰 /b(300)→ 剩 300
-        assert_eq!(victims, vec![std::path::PathBuf::from("/a"), std::path::PathBuf::from("/b")]);
+        assert_eq!(
+            victims,
+            vec![
+                std::path::PathBuf::from("/a"),
+                std::path::PathBuf::from("/b")
+            ]
+        );
     }
 
     #[test]

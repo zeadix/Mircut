@@ -111,7 +111,7 @@ fn parse_srt_time_pair(line: &str) -> Option<(f64, f64)> {
 /// 导出 SRT 文本。
 pub fn to_srt(cues: &[SubtitleCue], ticks_per_sec: f64) -> String {
     let fmt = |t: i64| {
-        let total_ms = (t as f64 / ticks_per_sec as f64 * 1000.0).round() as i64;
+        let total_ms = (t as f64 / ticks_per_sec * 1000.0).round() as i64;
         let ms = total_ms % 1000;
         let s = total_ms / 1000;
         format!(
@@ -218,7 +218,7 @@ pub fn to_ass(
     play_res: (u32, u32),
 ) -> String {
     let fmt = |t: i64| {
-        let total_cs = (t as f64 / ticks_per_sec as f64 * 100.0).round() as i64;
+        let total_cs = (t as f64 / ticks_per_sec * 100.0).round() as i64;
         let cs = total_cs % 100;
         let s = total_cs / 100;
         format!("{}:{:02}:{:02}.{:02}", s / 3600, (s / 60) % 60, s % 60, cs)

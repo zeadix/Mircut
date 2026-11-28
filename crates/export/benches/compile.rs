@@ -20,6 +20,7 @@ fn bench_doc(n_tracks: usize, clips_per_track: usize) -> Document {
         name: None,
         fps: None,
         tags: vec![],
+        size_bytes: 0,
     });
     for t in 0..n_tracks {
         doc.tracks.push(Track {
@@ -48,6 +49,7 @@ fn bench_doc(n_tracks: usize, clips_per_track: usize) -> Document {
                 speed: 1.0,
                 volume: 1.0,
                 muted: false,
+                text: None,
                 lane: None,
                 fx: Default::default(),
             });

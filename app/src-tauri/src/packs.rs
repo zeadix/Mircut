@@ -1,3 +1,4 @@
+#![allow(clippy::field_reassign_with_default)] // 惯用写法:Default 后逐字段配置(大量测试/迁移代码)
 //! 素材包(veditor-pack.json):贴纸/文字样式/字幕样式/滤镜素材包的分发与导入导出。
 //! 与 plugin.json 滤镜包互补:素材包面向"素材条目"(贴纸/模板),插件面向"预设参数"。
 
@@ -79,15 +80,16 @@ pub(crate) fn check_pack_updates() -> Result<serde_json::Value, String> {
     let manifest: PackManifestFile =
         serde_json::from_str(&body).map_err(|e| format!("清单解析失败: {e}"))?;
     let installed = read_installed();
-    let ver_of = |id: &str| installed.iter().find(|i| i.id == id).map(|i| i.version.clone());
+    let ver_of = |id: &str| {
+        installed
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.version.clone())
+    };
     let updates: Vec<serde_json::Value> = manifest
         .packs
         .iter()
-        .filter(|p| {
-            ver_of(&p.id)
-                .map(|v| v != p.version)
-                .unwrap_or(true)
-        })
+        .filter(|p| ver_of(&p.id).map(|v| v != p.version).unwrap_or(true))
         .map(|p| {
             serde_json::json!({
                 "id": p.id, "name": p.name, "version": p.version,
@@ -126,14 +128,18 @@ pub(crate) async fn download_pack_update(
             .timeout(std::time::Duration::from_secs(300))
             .call()
             .map_err(|e| format!("下载失败: {e}"))?;
-        let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok());
+        let total = resp
+            .header("Content-Length")
+            .and_then(|v| v.parse::<u64>().ok());
         let mut reader = resp.into_reader();
         let mut buf = [0u8; 16384];
         let mut received: u64 = 0;
         let mut last: i64 = -1;
         let mut out: Vec<u8> = Vec::new();
         loop {
-            let n = reader.read(&mut buf).map_err(|e| format!("下载中断: {e}"))?;
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("下载中断: {e}"))?;
             if n == 0 {
                 break;
             }

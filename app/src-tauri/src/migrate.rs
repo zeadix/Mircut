@@ -39,14 +39,16 @@ fn migrate_text_overlays(doc: &mut Document) {
         // 位置/字号 → fx.rect(x/y 中心;字号以 rect.h 相对画布高表达,1080p 基准)
         let tps = (doc.timebase.num / doc.timebase.den.max(1)) as f64;
         let font_h = (o.font_size as f64 / 1080.0).clamp(0.02, 0.9);
-        let mut fx = veditor_core::ClipFx::default();
-        fx.rect = Some(veditor_core::FxRect {
-            x: o.x,
-            y: o.y,
-            w: (font_h * 8.0).min(1.0),
-            h: font_h,
-            stretch: false,
-        });
+        let mut fx = veditor_core::ClipFx {
+            rect: Some(veditor_core::FxRect {
+                x: o.x,
+                y: o.y,
+                w: (font_h * 8.0).min(1.0),
+                h: font_h,
+                stretch: false,
+            }),
+            ..Default::default()
+        };
         // 旧入场动画 → 新 fx.enter(旧系统固定 0.5s)
         fx.enter = match o.animation {
             veditor_core::TextAnimation::FadeIn => Some(veditor_core::ClipAnim {
@@ -172,8 +174,10 @@ fn migrate_image_overlays(doc: &mut Document) {
             h: o.scale * ah as f64 / aw as f64,
             stretch: false,
         });
-        let mut fx = veditor_core::ClipFx::default();
-        fx.rect = rect;
+        let mut fx = veditor_core::ClipFx {
+            rect,
+            ..Default::default()
+        };
         if (o.opacity - 1.0).abs() > 1e-3 {
             fx.opacity = Animatable {
                 keyframes: vec![Keyframe {

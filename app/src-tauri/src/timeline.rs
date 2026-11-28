@@ -1,3 +1,4 @@
+#![allow(clippy::field_reassign_with_default)] // 惯用写法:Default 后逐字段配置(大量测试/迁移代码)
 //! 时间轴:片段/轨道/标记/撤销重做/拖放/修剪命令(自动拆分自 main.rs)。
 use crate::state::{file_track_fixup_commands, AppState, Inner};
 use crate::util::uuid_of;
@@ -376,7 +377,7 @@ pub(crate) fn move_clip(
         cmds.extend(file_track_fixup_commands(
             &sim,
             &new_track_id,
-            &[clip_id.clone()],
+            std::slice::from_ref(&clip_id),
         ));
     }
     inner.exec(Box::new(veditor_core::Compound::new("移动片段", cmds)));
@@ -446,12 +447,6 @@ pub(crate) struct MoveEntry {
     pub new_track_id: String,
     #[serde(default)]
     pub lane: Option<String>,
-}
-
-/// 生成不与现有片段冲突的新片段 id。
-/// (旧实现 `len+n` 在删除片段后会撞号:两个 clip 同 id 导致前端配对/命中错乱)
-fn next_clip_id(doc: &veditor_core::Document, seq: &mut usize) -> String {
-    next_typed_clip_id(doc, "c", seq)
 }
 
 /// 片段类型(决定 ID 前缀与类型开关):
@@ -694,7 +689,7 @@ pub(crate) fn drop_asset(
                 fx: fx.clone(),
                 text: Some(tdata),
             };
-            let id = clip.id.clone();
+            let _id = clip.id.clone();
             inner.exec(Box::new(AddClip { clip }));
             added += 1;
         }
@@ -951,7 +946,7 @@ pub(crate) fn duplicate_clip(
     }
     inner.exec(Box::new(veditor_core::Compound::new("复制片段", cmds)));
     // 块级修正(新块为锚,保位;防与其他块重合)
-    for cmd in file_track_fixup_commands(&inner.doc, &track_id, &[new_id.clone()]) {
+    for cmd in file_track_fixup_commands(&inner.doc, &track_id, std::slice::from_ref(&new_id)) {
         inner.exec(cmd);
     }
     Ok(new_id)
@@ -1037,7 +1032,7 @@ pub(crate) fn set_clip_range(
     )));
     if inner.doc.track(&track).map(|t| t.kind) == Some(TrackKind::File) {
         // File 轨块级修正(配对对齐 + 重叠兜底;改动块保位)
-        for cmd in file_track_fixup_commands(&inner.doc, &track, &[clip_id.clone()]) {
+        for cmd in file_track_fixup_commands(&inner.doc, &track, std::slice::from_ref(&clip_id)) {
             inner.exec(cmd);
         }
     } else {
@@ -1072,8 +1067,8 @@ pub(crate) fn trim_clip(
     if edge == "left" {
         // 头修剪:入点右移量 -> source_in 增加
         // 左界:source_in ≥ 0(可回移 ticks = 源入点秒数 × tps / speed)
-        let min_start = clip.start
-            - ((clip.asset.source_in * clip.speed.max(1e-3) * tps as f64).floor() as i64);
+        let min_start =
+            clip.start - ((clip.asset.source_in * clip.speed.max(1e-3) * tps).floor() as i64);
         start = start.max(min_start.max(0));
         let delta_ticks = start - clip.start;
         // 起点被钳制后时长随之修正(块末端保持不动)
@@ -1085,14 +1080,14 @@ pub(crate) fn trim_clip(
         }
         // 时长不能超过剩余源内容
         let max_dur_secs = asset.duration_secs - new_source_in;
-        let max_dur_ticks = (max_dur_secs / clip.speed * tps as f64).floor() as i64;
+        let max_dur_ticks = (max_dur_secs / clip.speed * tps).floor() as i64;
         dur = dur.min(max_dur_ticks.max(min_ticks));
         let cmd = veditor_core::TrimClip::new(clip_id.clone(), start, dur, delta_secs);
         inner.exec(Box::new(cmd));
     } else {
         // 尾修剪:只改时长;上限 = 剩余源内容
         let remain_secs = asset.duration_secs - clip.asset.source_in;
-        let max_dur_ticks = (remain_secs / clip.speed * tps as f64).floor() as i64;
+        let max_dur_ticks = (remain_secs / clip.speed * tps).floor() as i64;
         dur = dur.min(max_dur_ticks.max(min_ticks));
         start = clip.start;
         let cmd = veditor_core::TrimClip::new(clip_id.clone(), start, dur, 0.0);
@@ -1200,11 +1195,11 @@ pub(crate) fn roll_edit(
     let l_used_secs = tb.secs(left.duration) * left.speed;
     let l_remain_secs = (l_asset.duration_secs - left.asset.source_in - l_used_secs).max(0.0);
     let max_right = if left.speed > 1e-3 {
-        (l_remain_secs / left.speed * tps as f64).floor() as i64
+        (l_remain_secs / left.speed * tps).floor() as i64
     } else {
         0
     };
-    let max_left = ((right.asset.source_in) / right.speed.max(1e-3) * tps as f64).floor() as i64;
+    let max_left = ((right.asset.source_in) / right.speed.max(1e-3) * tps).floor() as i64;
     let delta = delta.clamp(
         -(right.duration - min_ticks).min(max_left),
         max_right.min(left.duration - min_ticks),
@@ -1570,7 +1565,7 @@ mod block_arrange_tests {
 #[cfg(test)]
 mod inspector_target_tests {
     use super::*;
-    use crate::state::Inner;
+
     use veditor_core::{Asset, AssetRef, Clip, Lane};
 
     fn doc_with_dual() -> (crate::state::AppState, String) {

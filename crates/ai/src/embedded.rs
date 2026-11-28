@@ -2,8 +2,8 @@
 //! 引擎直接编译进应用二进制,无需用户安装 whisper-cli。
 //! 输入媒体先经 ffmpeg 转为 16kHz 单声道 wav,再逐样本推理。
 
-use crate::{TranscriptSegment, Transcriber};
-use anyhow::{Context, anyhow};
+use crate::{Transcriber, TranscriptSegment};
+use anyhow::{anyhow, Context};
 use std::path::{Path, PathBuf};
 
 /// 内置 whisper 引擎(仅需要一个 ggml 模型文件)。
@@ -33,16 +33,15 @@ impl WhisperEmbedded {
                 .map(|d| d.as_millis())
                 .unwrap_or(0)
         ));
-        let st = std::process::Command::new("ffmpeg")
+        let ok = std::process::Command::new("ffmpeg")
             .args(["-y", "-v", "error", "-i"])
             .arg(media)
             .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
             .arg(&out)
             .status()
+            .map(|st| st.success())
             .context("启动 ffmpeg 失败")?;
-        if !st.success() || !out.exists() {
-            return Err(anyhow!("音频转换失败(ffmpeg)"));
-        }
+        anyhow::ensure!(ok && out.exists(), "音频转换失败(ffmpeg)");
         Ok(out)
     }
 }
@@ -83,7 +82,7 @@ impl WhisperEmbedded {
             return Ok(Vec::new());
         }
         let mut samples = vec![0.0f32; orig.len()];
-        whisper_rs::convert_integer_to_float_audio(&orig, &mut samples);
+        let _ = whisper_rs::convert_integer_to_float_audio(&orig, &mut samples);
 
         let ctx = WhisperContext::new_with_params(
             self.model_path.to_string_lossy().as_ref(),
