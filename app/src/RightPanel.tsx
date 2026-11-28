@@ -8,7 +8,8 @@ interface Props {
   curveEditIds?: Set<string> | null;
   onCurveEditEnter?: (ids: string[]) => void;
   onCurveEditDone?: (save: boolean) => void;
-  playhead: number;
+  /// 播放头真值(事件时读取:打帧/定格等仅点击时使用,不随播放重渲染)。
+  playheadRef: { current: number };
   fps: number;
   onRefresh: () => Promise<void>;
   onBatchRemove: () => Promise<void>;
@@ -29,7 +30,7 @@ function RightPanelInner({
   curveEditIds,
   onCurveEditEnter,
   onCurveEditDone,
-  playhead,
+  playheadRef,
   fps,
   onRefresh,
   onBatchRemove,
@@ -53,7 +54,7 @@ function RightPanelInner({
         onBatchRemove={onBatchRemove}
         onBatchAudio={onBatchAudio}
         onRefresh={onRefresh}
-        playheadTicks={playhead}
+        playheadRef={playheadRef}
         editingText={editingTextClipId === selOne ? selOne : null}
         onEndTextEdit={onEndTextEdit}
       />

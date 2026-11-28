@@ -52,14 +52,15 @@ interface Props {
   onBatchRemove?: () => Promise<void>;
   onBatchAudio?: (volume: number | null, muted: boolean | null) => Promise<void>;
   onRefresh: () => Promise<void>;
-  playheadTicks: number;
+  /// 播放头真值(事件时读取:打帧/定格仅点击时使用,不随播放重渲染)。
+  playheadRef: { current: number };
   /// 双击文字进入编辑模式的片段(文字区高亮 + 聚焦;null = 非编辑态)。
   editingText?: string | null;
   onEndTextEdit?: () => void;
 }
 
 /// 右侧属性检查器:变速/音量/调色/关键帧/转场。
-function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], curveEditIds = null, onCurveEditEnter, onCurveEditDone, onBatchRemove, onBatchAudio, onRefresh, playheadTicks, editingText, onEndTextEdit }: Props) {
+function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], curveEditIds = null, onCurveEditEnter, onCurveEditDone, onBatchRemove, onBatchAudio, onRefresh, playheadRef, editingText, onEndTextEdit }: Props) {
   const tps = doc.timebase.num / doc.timebase.den;
   // React Bits · Counter:数值滚动展示
   /// 编辑态去重:同一次进入只 autofocus 一次。
@@ -462,14 +463,14 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
   }
 
   async function addKeyframe(prop: api.KeyframeProp, value = 1.0) {
-    await api.setKeyframe(clip!.id, prop, playheadTicks - clip!.start, value, "smooth");
+    await api.setKeyframe(clip!.id, prop, playheadRef.current - clip!.start, value, "smooth");
     await onRefresh();
   }
 
   /// 音量帧:写入音频目标(视频块 -> 配对音频块;时间基准也用目标块的起点)。
   async function addKeyframeVolume(value = 1.0) {
     if (!audioTarget) return;
-    await api.setKeyframe(audioTarget.id, "volume", playheadTicks - audioTarget.start, value, "smooth");
+    await api.setKeyframe(audioTarget.id, "volume", playheadRef.current - audioTarget.start, value, "smooth");
     await onRefresh();
   }
 
@@ -778,7 +779,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
           const { invoke } = await import("@tauri-apps/api/core");
           await invoke("freeze_frame", {
             clipId: clip.id,
-            pos: clip.start + (playheadTicks > clip.start ? playheadTicks - clip.start : 0),
+            pos: clip.start + (playheadRef.current > clip.start ? playheadRef.current - clip.start : 0),
             freezeSecs: 1.0,
           });
           await onRefresh();
@@ -1197,7 +1198,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
             className="btn"
             onClick={async () => {
               // 位移帧:x/y 同一时刻成对添加(保持位置连续)
-              const t = playheadTicks - clip!.start;
+              const t = playheadRef.current - clip!.start;
               const xk = clip!.fx?.x_offset?.keyframes ?? [];
               const yk = clip!.fx?.y_offset?.keyframes ?? [];
               const cur = xk.length >= 2 || yk.length >= 2 ? 0 : 0.72;

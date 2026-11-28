@@ -376,7 +376,7 @@ const panelComponents: Record<string, () => ReactElement> = {
             curveEditIds={c.curveEditIds}
             onCurveEditEnter={c.enterCurveEdit}
             onCurveEditDone={c.exitCurveEdit}
-            playhead={useEditor((st) => st.playhead)}
+            playheadRef={c.playheadRef}
             fps={c.fps}
             onRefresh={c.refresh}
             onBatchRemove={c.onBatchRemove}
@@ -410,7 +410,7 @@ const panelComponents: Record<string, () => ReactElement> = {
         <ErrorBoundary label="文字面板">
           <TextPanel
             doc={c.doc}
-            playheadTicks={useEditor((st) => st.playhead)}
+            playheadRef={c.playheadRef}
             onSeek={c.setPlayhead}
             onRefresh={c.refresh}
           />
@@ -433,7 +433,7 @@ const panelComponents: Record<string, () => ReactElement> = {
     return (
       <div data-panel="packs" style={{ height: "100%", overflowY: "auto" }}>
         <ErrorBoundary label="素材包面板">
-          <PackPanel doc={c.doc} playheadTicks={useEditor((st) => st.playhead)} onRefresh={c.refresh} onStatus={c.setStatus} />
+          <PackPanel doc={c.doc} playheadRef={c.playheadRef} onRefresh={c.refresh} onStatus={c.setStatus} />
         </ErrorBoundary>
       </div>
     );

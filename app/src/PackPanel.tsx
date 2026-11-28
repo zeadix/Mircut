@@ -7,7 +7,8 @@ import { useLang } from "./useLang";
 
 interface Props {
   doc: Document;
-  playheadTicks: number;
+  /// 播放头真值(事件时读取:仅应用素材包条目时使用,不随播放重渲染)。
+  playheadRef: { current: number };
   onRefresh: () => Promise<void>;
   onStatus: (msg: string) => void;
 }
@@ -22,7 +23,7 @@ const KIND_LABEL: Record<string, string> = {
 
 /// 素材包面板:浏览/导入本地素材包,条目应用到播放头(贴纸/文字样式/
 /// 字幕样式)或选中片段(滤镜)。与 plugin.json 滤镜包互补。
-function PackPanelInner({ doc, playheadTicks, onRefresh, onStatus }: Props) {
+function PackPanelInner({ doc, playheadRef, onRefresh, onStatus }: Props) {
   const [packs, setPacks] = useState<api.PackInfo[]>([]);
   const [openId, setOpenId] = useState<string | null>(null);
   /// 官方资源包更新(独立于软件更新的 packs.json 通道)。
@@ -111,7 +112,7 @@ function PackPanelInner({ doc, playheadTicks, onRefresh, onStatus }: Props) {
       await api.applyPackItem(
         pack.id,
         { ...item, _kind: pack.kind },
-        playheadTicks,
+        playheadRef.current,
         Math.round(3 * tps)
       );
       await onRefresh();

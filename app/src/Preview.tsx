@@ -714,6 +714,11 @@ const [url, setUrl] = useState<string | null>(null);
     const tick = () => {
       timer = null;
       if (stopped) return;
+      // 本实例不可见(非激活 tab,display:none 保活)时跳过取帧 —— 隐藏面板不再耗帧
+      if (rootRef.current && rootRef.current.getBoundingClientRect().width === 0) {
+        timer = setTimeout(tick, 250);
+        return;
+      }
       const liveT = livePlayheadRef ? livePlayheadRef.current : latest.current.t;
       latest.current.t = liveT;
       const live = computeLayers(liveT);

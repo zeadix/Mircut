@@ -7,7 +7,8 @@ import type { Document } from "./types";
 
 interface Props {
   doc: Document;
-  playheadTicks: number;
+  /// 播放头真值(事件时读取:仅在「新建文字」点击时使用,不随播放重渲染)。
+  playheadRef: { current: number };
   /// 定位到某时刻(列表跳转按钮)。
   onSeek: (ticks: number) => void;
   onRefresh: () => Promise<void>;
@@ -17,7 +18,7 @@ interface Props {
  * 文字面板:新建文字片段(真轨片段,与视频同管道)+ 图文成片 + AI 配音。
  * 内容/样式/出入场动画在属性面板编辑(选中文字片段后)。
  */
-function TextPanelInner({ doc, playheadTicks, onSeek, onRefresh }: Props) {
+function TextPanelInner({ doc, playheadRef, onSeek, onRefresh }: Props) {
   const [status, setStatus] = useState("");
   const [ttsText, setTtsText] = useState("");
   const [articleText, setArticleText] = useState("");
@@ -34,7 +35,7 @@ function TextPanelInner({ doc, playheadTicks, onSeek, onRefresh }: Props) {
 
   async function addText() {
     try {
-      await api.dropText(playheadTicks);
+      await api.dropText(playheadRef.current);
       await onRefresh();
       setStatus("文字片段已放到播放头(3 秒;选中后到属性面板编辑内容/样式/动画)");
     } catch (e) {
