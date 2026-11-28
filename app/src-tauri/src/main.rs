@@ -204,20 +204,26 @@ async fn download_update(app: tauri::AppHandle, url: String) -> Result<String, S
         let dir = std::path::Path::new(&home).join("Downloads");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败: {e}"))?;
         let dest = dir.join(&file_name);
-        let mut file = std::fs::File::create(&dest).map_err(|e| format!("写入失败: {e}"))?;
+        // 经 .part 中转:中断/失败不残留半截安装包冒充成品;完成后原子改名
+        let part = dir.join(format!("{file_name}.part"));
+        let mut file = std::fs::File::create(&part).map_err(|e| format!("写入失败: {e}"))?;
         let mut reader = resp.into_reader();
         let mut buf = [0u8; 64 * 1024];
         let mut received: u64 = 0;
         let mut last_pct: i64 = -1;
         loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("下载中断: {e}"))?;
+            let n = reader.read(&mut buf).map_err(|e| {
+                let _ = std::fs::remove_file(&part);
+                format!("下载中断: {e}")
+            })?;
             if n == 0 {
                 break;
             }
             file.write_all(&buf[..n])
-                .map_err(|e| format!("写入失败: {e}"))?;
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&part);
+                    format!("写入失败: {e}")
+                })?;
             received += n as u64;
             if let Some(total) = total {
                 let pct = (received as f64 / total as f64 * 100.0).round() as i64;
@@ -231,6 +237,7 @@ async fn download_update(app: tauri::AppHandle, url: String) -> Result<String, S
                 }
             }
         }
+        std::fs::rename(&part, &dest).map_err(|e| format!("落盘失败: {e}"))?;
         let _ = tauri::Emitter::emit(
             &app,
             "update-download-progress",

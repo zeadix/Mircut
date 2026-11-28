@@ -2394,9 +2394,16 @@ pub fn run_export_tracked(
     cancel: Arc<AtomicBool>,
 ) -> Result<PathBuf> {
     let out_path = args.last().cloned().unwrap_or_default();
+    // 输出经 .part 中转:ffmpeg 直接写最终名时,失败/取消会残留损坏文件冒充成品
+    let mut part_args = args.to_vec();
+    let part_path = format!("{out_path}.part");
+    if !out_path.is_empty() {
+        let n = part_args.len();
+        part_args[n - 1] = part_path.clone();
+    }
     let mut child = Command::new("ffmpeg")
         .args(["-progress", "pipe:2", "-nostats", "-nostdin"])
-        .args(args)
+        .args(&part_args)
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
@@ -2414,10 +2421,10 @@ pub fn run_export_tracked(
             Ok(0) => break,
             Ok(n) => {
                 tail.push_str(&String::from_utf8_lossy(&buf[..n]));
-                // 只保留末尾若干行,防膨胀
-                if tail.len() > 16_384 {
-                    let keep = tail.len() - 8192;
-                    tail = tail[keep..].to_string();
+                // 只保留末尾若干行,防膨胀(按字符边界截,避免腰斩多字节字符)
+                if tail.chars().count() > 16_384 {
+                    let skip = tail.chars().count() - 8_192;
+                    tail = tail.chars().skip(skip).collect();
                 }
                 // -progress 输出行: out_time_us=1234567 或 out_time=00:00:01.23
                 for line in tail.lines().rev() {
@@ -2448,14 +2455,21 @@ pub fn run_export_tracked(
     }
     let status = child.wait().context("等待 ffmpeg 失败")?;
     if cancelled {
-        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(&part_path);
         anyhow::bail!("已取消");
     }
-    ensure!(
-        status.success(),
-        "导出失败: {}",
-        summarize_ffmpeg_error(&tail)
-    );
+    let ok = status.success() && std::path::Path::new(&part_path).metadata().map(|m| m.len() > 0).unwrap_or(false);
+    if !ok {
+        let _ = std::fs::remove_file(&part_path);
+        ensure!(
+            status.success(),
+            "导出失败: {}",
+            summarize_ffmpeg_error(&tail)
+        );
+        anyhow::bail!("导出失败: 输出为空");
+    }
+    // 原子改名:成品文件只在完整落盘后出现
+    std::fs::rename(&part_path, &out_path).context("导出产物改名失败")?;
     progress(ExportProgress::Done);
     Ok(PathBuf::from(out_path))
 }
