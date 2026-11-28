@@ -51,7 +51,8 @@ test("时间轴:自动前移开关存在且可切换(原波纹)", async ({ page 
 
   const cb = page.locator("label[title*='自动前移'] input");
   await expect(cb).toBeVisible();
-  await expect(page.locator("label[title*='自动前移']")).toContainText("自动前移");
+  // 图标化开关:文案经 aria-label 承载
+  await expect(cb).toHaveAttribute("aria-label", "自动前移");
   // 术语已直白化:不再出现"波纹"
   await expect(page.getByText("波纹", { exact: true })).toHaveCount(0);
 

@@ -871,3 +871,49 @@ fieldset legend {
   color: var(--text-dim);
   font-size: 11px;
 }
+
+/* ===== 时间轴工具条:图标开关(隐藏 checkbox,状态经 :has 反映) ===== */
+.tl-tools .tl-toggle,
+.tl-tools .tl-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  min-width: 26px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius-ctl);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.tl-tools .tl-btn:hover,
+.tl-tools .tl-toggle:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+.tl-tools .tl-btn[disabled] {
+  opacity: 0.38;
+  pointer-events: none;
+}
+.tl-tools .tl-toggle input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.tl-tools .tl-toggle:has(input:checked) {
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+.tl-tools .tl-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--line-strong);
+  margin: 0 4px;
+}

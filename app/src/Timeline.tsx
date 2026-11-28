@@ -5,13 +5,17 @@ import { isDropYValid, resolveDropTarget, insertToMoveIdx } from "./drop";
 import { sourceSecsAt, valueAt } from "./anim";
 import { registerThemeInvalidate } from "./theme";
 import { useAppSettings } from "./settings";
-import { Lock, LockOpen, Eye, EyeSlash, Image as ImageIcon, SpeakerHigh, SpeakerLow, SpeakerSlash, TextAa, Video, VideoCameraSlash, X } from "@phosphor-icons/react";
+import { Lock, LockOpen, Eye, EyeSlash, Image as ImageIcon, SpeakerHigh, SpeakerLow, SpeakerSlash, TextAa, Video, VideoCameraSlash, X, Magnet, ArrowLineLeft, CursorClick, ArrowsHorizontal, Monitor, Scissors, Copy, Trash, ArrowUUpLeft, ArrowUUpRight } from "@phosphor-icons/react";
 
 interface Props {
   doc: Document;
   playheadTicks: number;
   /// 播放中(启用播放头 rAF 泵:直驱 DOM/自动跟随,不经 5Hz 状态)。
   playing?: boolean;
+  /// 工具条撤销/重做(与片段菜单同源回调;缺省不显示)。
+  onUndoRedo?: { undo: () => void; redo: () => void };
+  /// 工具条编辑操作(分割/删除;随选中态启用)。
+  onEditOps?: { split: () => void; remove: () => void };
   /// App 权威实时播放头(泵的数据源;缺省回退 playheadTicks)。
   livePlayheadRef?: { current: number };
   onSeek: (ticks: number) => void;
@@ -338,6 +342,8 @@ function TimelineInner({
   playheadTicks,
   playing,
   livePlayheadRef,
+  onUndoRedo,
+  onEditOps,
   onSeek,
   onClipClick,
   onSelectMany,
@@ -2630,44 +2636,57 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
       onDragLeave={() => { setDropHint(null); dropTargetRef.current = null; }}
       onDrop={onDrop}
     >
-      <div style={{ display: "flex", fontSize: 10, color: "var(--text-dim)", padding: "2px 8px", gap: 10, alignItems: "center" }}>
-        <label>
-          <input type="checkbox" checked={snap} onChange={(e) => setSnap(e.target.checked)} /> 吸附
+      <div className="tl-tools" style={{ display: "flex", fontSize: 10, color: "var(--text-dim)", padding: "4px 8px", gap: 2, alignItems: "center" }}>
+        {/* 撤销/重做/分割/复制/删除(与片段菜单同源回调;原型工具条) */}
+        {onUndoRedo && (
+          <>
+            <button className="tl-btn" title="撤销  Ctrl+Z" aria-label="撤销" onClick={onUndoRedo.undo}><ArrowUUpLeft size={14} /></button>
+            <button className="tl-btn" title="重做  Ctrl+Shift+Z" aria-label="重做" onClick={onUndoRedo.redo}><ArrowUUpRight size={14} /></button>
+          </>
+        )}
+        {onEditOps && (
+          <>
+            <span className="tl-sep" />
+            <button className="tl-btn" title="分割选中片段  S" aria-label="分割选中片段" disabled={!selectedClipIds?.length} onClick={onEditOps.split}><Scissors size={14} /></button>
+            <button className="tl-btn" title="删除选中片段  Delete" aria-label="删除选中片段" disabled={!selectedClipIds?.length} onClick={onEditOps.remove}><Trash size={14} /></button>
+          </>
+        )}
+        <span className="tl-sep" />
+        <label className="tl-toggle" title="吸附:拖拽/修剪时吸附到片段边缘与播放头">
+          <input type="checkbox" checked={snap} onChange={(e) => setSnap(e.target.checked)} aria-label="吸附" />
+          <Magnet size={14} />
         </label>
-          <label title="自动前移:开启后,删除一个视频/音频块、或把它剪短时,同一轨道后面的块会自动往前移动,补上空出来的位置(不留空隙)。关闭后:后面的块原地不动,空位就空着。">
-            <input type="checkbox" checked={ripple} onChange={(e) => setRipple(e.target.checked)} /> 自动前移
-          </label>
-        <label
-          title="点击定位:开启后单击时间轴空白处,播放头立即跳到点击位置(拖拽仍为框选;点击片段仍是选中)"
-          style={{ display: "inline-flex", alignItems: "center", gap: 2, fontSize: 10, color: clickSeek ? "var(--accent)" : undefined }}
-        >
-          <input type="checkbox" checked={clickSeek} onChange={(e) => setClickSeek(e.target.checked)} /> 点击定位
+        <label className="tl-toggle" title="自动前移:开启后,删除一个视频/音频块、或把它剪短时,同一轨道后面的块会自动往前移动,补上空出来的位置(不留空隙)。关闭后:后面的块原地不动,空位就空着。">
+          <input type="checkbox" checked={ripple} onChange={(e) => setRipple(e.target.checked)} aria-label="自动前移" />
+          <ArrowLineLeft size={14} />
         </label>
-        <label
-          title="自动跟随时间帧:播放/定位时滚动条自动移动,使播放头处于窗口中心;取消后播放头走出视野即消失"
-          style={{ display: "inline-flex", alignItems: "center", gap: 2, fontSize: 10, color: autoFollow ? "var(--accent)" : undefined }}
-        >
-          <input type="checkbox" checked={autoFollow} onChange={(e) => setAutoFollow(e.target.checked)} /> 自动跟随
+        <label className="tl-toggle" title="点击定位:开启后单击时间轴空白处,播放头立即跳到点击位置(拖拽仍为框选;点击片段仍是选中)">
+          <input type="checkbox" checked={clickSeek} onChange={(e) => setClickSeek(e.target.checked)} aria-label="点击定位" />
+          <CursorClick size={14} />
         </label>
-        <label
-          title="元素块预览:开启后片段内显示帧图像/图片/文字/波形等可视化信息;关闭后用按类型着色的纯色块代替(视频蓝/图片青/音频绿/文字紫),节省渲染性能"
-          style={{ display: "inline-flex", alignItems: "center", gap: 2, fontSize: 10, color: clipPreview ? "var(--accent)" : undefined }}
-        >
-          <input type="checkbox" checked={clipPreview} onChange={(e) => setClipPreview(e.target.checked)} /> 元素块预览
+        <label className="tl-toggle" title="自动跟随时间帧:播放/定位时滚动条自动移动,使播放头处于窗口中心;取消后播放头走出视野即消失">
+          <input type="checkbox" checked={autoFollow} onChange={(e) => setAutoFollow(e.target.checked)} aria-label="自动跟随" />
+          <ArrowsHorizontal size={14} />
         </label>
-        <label>
-          轨高
+        <label className="tl-toggle" title="元素块预览:开启后片段内显示帧图像/图片/文字/波形等可视化信息;关闭后用按类型着色的纯色块代替(视频蓝/图片青/音频绿/文字紫),节省渲染性能">
+          <input type="checkbox" checked={clipPreview} onChange={(e) => setClipPreview(e.target.checked)} aria-label="元素块预览" />
+          <Monitor size={14} />
+        </label>
+        <span className="tl-sep" />
+        <label className="tl-toggle tl-range" title="轨道高度">
+          <span style={{ fontSize: 10 }}>轨高</span>
           <input
             type="range"
             min={MIN_TRACK_H}
             max={120}
             value={trackH}
             onChange={(e) => setTrackH(Number(e.target.value))}
-            style={{ verticalAlign: "middle", width: 70 }}
+            style={{ width: 56 }}
+            title="轨道高度"
           />
         </label>
-        <label>
-          缩放
+        <label className="tl-toggle tl-range" title="时间轴缩放(也支持 Ctrl+滚轮)">
+          <span style={{ fontSize: 10 }}>缩放</span>
           <input
             type="range"
             min={-1}
@@ -2675,13 +2694,13 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
             step={0.05}
             value={Math.log10(pxPerTick)}
             onChange={(e) => setPxPerTick(Math.pow(10, Number(e.target.value)))}
-            style={{ verticalAlign: "middle", width: 90 }}
+            style={{ width: 80 }}
             title="时间轴缩放(也支持 Ctrl+滚轮)"
           />
         </label>
         <span style={{ flex: 1 }} />
-        <span>
-          {fmtTicks(playheadTicks, tps)} / 内容 {fmtTicks(contentEndTick, tps)}
+        <span className="tl-tc" style={{ fontFamily: "var(--mono, monospace)", fontSize: 11, fontVariantNumeric: "tabular-nums" }}>
+          {fmtTicks(playheadTicks, tps)} <span style={{ color: "var(--text-dim)" }}>/ 内容 {fmtTicks(contentEndTick, tps)}</span>
         </span>
       </div>
       {/* 刻度尺+轨道统一包裹:播放头作为单一元素横跨上刻度尺/轨道/下刻度尺 */}
