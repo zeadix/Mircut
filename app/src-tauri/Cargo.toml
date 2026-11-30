@@ -21,3 +21,7 @@ veditor-media = { path = "../../crates/media" }
 veditor-render = { path = "../../crates/render" }
 veditor-export = { path = "../../crates/export" }
 veditor-ai = { path = "../../crates/ai" }
+
+# M2:导出大工程 fd 余量(启动时 RLIMIT_NOFILE 软限提升;Windows 无此概念)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

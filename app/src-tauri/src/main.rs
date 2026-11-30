@@ -337,6 +337,23 @@ use veditor_render::Renderer;
 // ---------- 导出 ----------
 
 fn main() {
+    // M2:fd 软上限提升到 min(硬上限, 16384)。大工程导出 = 数百个双流块输入
+    // + 滤镜图进程,Linux 默认软限 1024 时实验实测 900 输入 OK / 1100 失败;
+    // A2 共用输入已减半,此处再加安全余量。失败静默(容器/受限环境硬限可能同样低)。
+    #[cfg(unix)]
+    unsafe {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 && rl.rlim_cur < rl.rlim_max {
+            let rl2 = libc::rlimit {
+                rlim_cur: rl.rlim_max.min(16384),
+                rlim_max: rl.rlim_max,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rl2);
+        }
+    }
     // 诊断模式:VEDITOR_AUTO_STRESS=1 时启动后自动在后端执行
     // seek/base64/scopes 风暴(不经 WebView),用于二分"点击即崩"的崩溃域。
     if std::env::var("VEDITOR_AUTO_STRESS").is_ok() {
