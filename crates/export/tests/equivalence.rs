@@ -688,7 +688,7 @@ fn export_stress_matches_sources() {
     let args = compile_ffmpeg_cmd(&doc, &params);
     if std::env::var("EQ_DUMP").is_ok() {
         for (i, a) in args.iter().enumerate() {
-            if i % 2 == 0 && (a == "-i" || a == "-filter_complex") {
+            if a == "-i" || a == "-ss" || a == "-filter_complex" {
                 println!(
                     "ARG[{}] {} {}",
                     i,

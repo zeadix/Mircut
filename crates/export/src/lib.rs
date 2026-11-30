@@ -561,25 +561,23 @@ fn text_anim_exprs(
     (join(alpha), join(dx), join(dy), join(zf))
 }
 
+/// 片段输入引用:索引 + 定位点(链内 trim 起点 = 目标时刻 − seek)。
+struct InputRef {
+    idx: usize,
+    seek: f64,
+}
+
 /// 单片段视频链(trim/变速/缩放/特效/不透明度/旋转 -> label)。
 /// 供主轨静态链与变速分段复用;cmd_tag 用于 sendcmd 命令文件命名。
 fn build_video_chain(
     doc: &Document,
     params: &ExportParams,
     c: &veditor_core::Clip,
-    input_idx: usize,
+    input: InputRef,
     label: &str,
     cmd_tag: &str,
 ) -> String {
-    build_video_chain_ex(
-        doc,
-        params,
-        c,
-        input_idx,
-        label,
-        cmd_tag,
-        &ChainMode::default(),
-    )
+    build_video_chain_ex(doc, params, c, input, label, cmd_tag, &ChainMode::default())
 }
 
 /// 链构建模式:时间轴定位(overlay 合成路径)与转场淡入。
@@ -595,17 +593,17 @@ fn build_video_chain_ex(
     doc: &Document,
     params: &ExportParams,
     c: &veditor_core::Clip,
-    input_idx: usize,
+    input: InputRef,
     label: &str,
     cmd_tag: &str,
     mode: &ChainMode,
 ) -> String {
-    let src = format!("[{}:v]", input_idx);
+    let src = format!("[{}:v]", input.idx);
     let label_owned = label.to_string();
     let label = &label_owned;
     let mut chain = format!(
         "{src}trim=start={:.3}:duration={:.3},setpts=PTS-STARTPTS",
-        c.asset.source_in,
+        (c.asset.source_in - input.seek).max(0.0),
         c.source_span_secs(&doc.timebase)
     );
     // 定格片段(speed == 0):单帧后 tpad 克隆
@@ -842,8 +840,58 @@ pub fn clip_type_enabled(track: &veditor_core::Track, clip: &veditor_core::Clip)
     }
 }
 
-/// 输入策略:每个消费片段一个独立 -i(ffmpeg 4.x 同输入拆多路 trim 会
-/// 共享解码状态导致 concat 时长错误,独立输入实测精确)。
+/// 视频片段的输入定位点(seek):源入点 − 右侧转场前借量。
+/// 与转场路径的 sc.source_in 公式严格一致(前借量受源起点/素材末尾限制),
+/// 保证所有视频链的 trim 起点(源入点/分段起点/前借入点)− seek 均 ≥ 0。
+fn video_input_seek(doc: &Document, c: &veditor_core::Clip) -> f64 {
+    let mut seek = c.asset.source_in;
+    if let Some(t) = doc.transitions.iter().find(|t| t.right_clip_id == c.id) {
+        let asset_dur = doc
+            .asset(&c.asset.asset_id)
+            .map(|a| a.duration_secs)
+            .unwrap_or(f64::MAX);
+        let want = t.duration_secs.min(0.9 * doc.timebase.secs(c.duration));
+        let pre = want
+            .min(c.asset.source_in)
+            .min((asset_dur - c.asset.source_in - c.source_span_secs(&doc.timebase)).max(0.0));
+        seek = (c.asset.source_in - pre).max(0.0);
+    }
+    seek.max(0.0)
+}
+
+/// 音频片段的输入定位点(seek)= 音频链的 atrim 起点:
+/// 源入点 − 右侧转场前借 + 负时差裁头(素材窗口右移)。链内起点 − seek = 0。
+fn audio_trim_start(doc: &Document, c: &veditor_core::Clip) -> f64 {
+    let a_pre = doc
+        .transitions
+        .iter()
+        .find(|t| t.right_clip_id == c.id)
+        .map(|t| {
+            let want = t.duration_secs.min(0.9 * doc.timebase.secs(c.duration));
+            want.min(c.asset.source_in)
+        })
+        .unwrap_or(0.0);
+    // 音频时差:配对视频块(同轨 Video 半区、同素材同起点同时长)
+    let a_offset = doc
+        .clips
+        .iter()
+        .find(|v| {
+            v.track_id == c.track_id
+                && v.lane == Some(veditor_core::Lane::Video)
+                && v.asset.asset_id == c.asset.asset_id
+                && v.start == c.start
+                && v.duration == c.duration
+        })
+        .map(|v| v.fx.audio_offset_secs)
+        .unwrap_or(0.0);
+    (c.asset.source_in - a_pre + (-a_offset).max(0.0)).max(0.0)
+}
+
+/// 输入策略(A1 输入定位 + A2 共用输入):每个消费片段一个 `-ss seek -i`,
+/// 裁剪由链内 `trim=start=目标−seek` 完成(seek = 该片段各链最小 trim 起点)。
+/// 相同 (路径, seek) 的视频/音频半区合并共用一个输入 —— 视频流 [N:v] 与
+/// 音频流 [N:a] 解码状态互不影响(旧注:同输入拆多路 trim 喂 concat 会
+/// 共享解码状态出错,只涉及同一视频流拆多路;视音频共用经实验+判定器验证)。
 pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> {
     let mut args: Vec<String> = vec!["-y".into()];
 
@@ -884,13 +932,29 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
             .collect()
     };
 
-    // 计划消费的片段(视频轨全量 + 音频轨全量),按顺序分配输入索引
+    // 计划消费的片段(视频轨全量 + 音频轨全量),按顺序分配输入索引;
+    // 相同 (路径, seek) 合并共用一个输入(clip_ids 记录全部消费片段)
     #[derive(Clone)]
     struct InputUse {
         path: String,
-        clip_id: String,
+        seek: f64,
+        clip_ids: Vec<String>,
     }
     let mut uses: Vec<InputUse> = Vec::new();
+    let mut push_use = |path: String, seek: f64, clip_id: String| {
+        if let Some(u) = uses
+            .iter_mut()
+            .find(|u| u.path == path && (u.seek - seek).abs() < 1e-6)
+        {
+            u.clip_ids.push(clip_id);
+            return;
+        }
+        uses.push(InputUse {
+            path,
+            seek,
+            clip_ids: vec![clip_id],
+        });
+    };
     // 仅音频导出:不收集视频片段输入(省去无谓的 -i 打开与探测)
     for vt in &video_tracks {
         if params.audio_only {
@@ -908,10 +972,8 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
             }
             if let Some(a) = doc.asset(&c.asset.asset_id) {
                 if !a.path.is_empty() {
-                    uses.push(InputUse {
-                        path: a.path.clone(),
-                        clip_id: c.id.clone(),
-                    });
+                    let (path, seek, id) = (a.path.clone(), video_input_seek(doc, c), c.id.clone());
+                    push_use(path, seek, id);
                 }
             }
         }
@@ -920,20 +982,33 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
         for c in doc.clips_on_lane(at, veditor_core::Lane::Audio) {
             if let Some(a) = doc.asset(&c.asset.asset_id) {
                 if a.has_audio && !a.path.is_empty() {
-                    uses.push(InputUse {
-                        path: a.path.clone(),
-                        clip_id: c.id.clone(),
-                    });
+                    let (path, seek, id) = (a.path.clone(), audio_trim_start(doc, c), c.id.clone());
+                    push_use(path, seek, id);
                 }
             }
         }
     }
     for u in &uses {
+        // A1 输入定位:seek=0 不发(命令更干净;解码行为一致)
+        if u.seek > 1e-6 {
+            args.push("-ss".into());
+            args.push(format!("{:.3}", u.seek));
+        }
         args.push("-i".into());
         args.push(u.path.clone());
     }
-    let input_of =
-        |clip_id: &str| -> usize { uses.iter().position(|u| u.clip_id == clip_id).unwrap_or(0) };
+    let input_of = |clip_id: &str| -> usize {
+        uses.iter()
+            .position(|u| u.clip_ids.iter().any(|id| id == clip_id))
+            .unwrap_or(0)
+    };
+    // 片段输入的定位点(链内 trim 起点全部以此为基准换算)
+    let seek_of = |clip_id: &str| -> f64 {
+        uses.iter()
+            .find(|u| u.clip_ids.iter().any(|id| id == clip_id))
+            .map(|u| u.seek)
+            .unwrap_or(0.0)
+    };
 
     let mut filters: Vec<String> = Vec::new();
     // 额外输入(alpha 序列/贴纸)全局索引计数(uses 只统计片段输入)
@@ -982,7 +1057,10 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                             doc,
                             params,
                             &sc,
-                            input_idx,
+                            InputRef {
+                                idx: input_idx,
+                                seek: seek_of(&c.id),
+                            },
                             &slabel,
                             &format!("cmd_{i}s{j}"),
                         ));
@@ -999,7 +1077,10 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                     doc,
                     params,
                     c,
-                    input_idx,
+                    InputRef {
+                        idx: input_idx,
+                        seek: seek_of(&c.id),
+                    },
                     &format!("[v{i}]"),
                     &format!("cmd_{i}"),
                 );
@@ -1154,7 +1235,10 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                                 doc,
                                 params,
                                 &sp,
-                                input_idx,
+                                InputRef {
+                                    idx: input_idx,
+                                    seek: seek_of(&c.id),
+                                },
                                 &slabel,
                                 &format!("cmd_tr{i}s{j}"),
                             ));
@@ -1182,7 +1266,10 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                             doc,
                             params,
                             &sc,
-                            input_idx,
+                            InputRef {
+                                idx: input_idx,
+                                seek: seek_of(&c.id),
+                            },
                             &vlabel,
                             &format!("cmd_tr{i}"),
                             &ChainMode {
@@ -1328,7 +1415,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                 if blend != veditor_core::BlendMode::Normal {
                     let mut chain = format!(
                         "[{input_idx}:v]trim=start={:.3}:duration={:.3},setpts=PTS-STARTPTS+{st:.3}/TB,scale={}:{},format=yuva420p",
-                        c.asset.source_in,
+                        (c.asset.source_in - seek_of(&c.id)).max(0.0),
                         c.source_span_secs(&doc.timebase),
                         params.width,
                         params.height
@@ -1400,14 +1487,14 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                 format!(
                     "[{}:v]trim=start={:.3}:duration={:.3},setpts=PTS-STARTPTS,setpts=PTS*{factor:.6}+{st:.3}/TB,",
                     input_idx,
-                    c.asset.source_in,
+                    (c.asset.source_in - seek_of(&c.id)).max(0.0),
                     src_range,
                 )
             } else {
                 let mut head = format!(
                     "[{}:v]trim=start={:.3}:duration={:.3},setpts=PTS-STARTPTS+{st:.3}/TB",
                     input_idx,
-                    c.asset.source_in,
+                    (c.asset.source_in - seek_of(&c.id)).max(0.0),
                     c.source_span_secs(&doc.timebase),
                 );
                 // 定格/单帧素材(图片片段):源只有 1 帧,clone 到片段时长,
@@ -1617,7 +1704,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                     let slabel = format!("[a{ti}_{i}s{j}]");
                     let mut schain = format!(
                         "{src}atrim=start={:.3}:duration={:.3},asetpts=PTS-STARTPTS",
-                        c.asset.source_in + seg.src_start,
+                        (c.asset.source_in + seg.src_start - seek_of(&c.id)).max(0.0),
                         seg.src_end - seg.src_start
                     );
                     if (seg.speed - 1.0).abs() > 1e-3 {
@@ -1677,8 +1764,9 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
             }
             let mut chain = format!(
                 "{src}atrim=start={:.3}:duration={:.3},asetpts=PTS-STARTPTS",
-                // 负偏移(提前):素材窗口右移 |offset|(开头被跳过)
-                c.asset.source_in - a_pre + (-a_offset).max(0.0),
+                // 负偏移(提前):素材窗口右移 |offset|(开头被跳过);
+                // 输入已定位到 audio_trim_start(与 uses 收集同公式),链内为相对起点
+                (c.asset.source_in - a_pre + (-a_offset).max(0.0) - seek_of(&c.id)).max(0.0),
                 c.source_span_secs(&doc.timebase)
             );
             // 音频变速(atempo 支持 0.5-2.0,范围外链式;M2 直接夹取)
@@ -3676,8 +3764,12 @@ mod tests {
         // 新结构:overlay 合成(总长不变),无 xfade
         assert!(!fc.contains("xfade="), "fc = {fc}");
         assert!(fc.contains("[vblack]"), "fc = {fc}");
-        // 右片段前借源窗口 + 提前 0.5s 淡入
-        assert!(fc.contains("trim=start=0.500:duration=1.000"), "fc = {fc}");
+        // 右片段前借源窗口:A1 输入定位 -ss 0.500,链内相对起点 trim=start=0
+        assert!(
+            args.windows(2).any(|w| w[0] == "-ss" && w[1] == "0.500"),
+            "args = {args:?}"
+        );
+        assert!(fc.contains("trim=start=0.000:duration=1.000"), "fc = {fc}");
         assert!(fc.contains("setpts=PTS+0.500/TB"), "fc = {fc}");
         assert!(
             fc.contains("fade=t=in:st=0.500:d=0.500:alpha=1"),
@@ -4884,14 +4976,17 @@ mod audio_offset_tests {
         assert!(fc.contains("adelay=1500:all=1"), "fc = {fc}");
     }
 
-    /// 时差 -0.5(提前):素材窗口右移(atrim start +0.5)裁头,adelay 不变。
+    /// 时差 -0.5(提前):素材窗口右移裁头 —— 裁头移入输入定位(-ss 前置),
+    /// 链内 atrim 相对起点归零,adelay 不变。
     #[test]
     fn audio_offset_negative_trims_head() {
-        let fc = audio_chain(&compile_ffmpeg_cmd(
-            &doc_with_pair(-0.5),
-            &ExportParams::default(),
-        ));
-        assert!(fc.contains("atrim=start=0.500"), "应裁头 0.5s: {fc}");
+        let args = compile_ffmpeg_cmd(&doc_with_pair(-0.5), &ExportParams::default());
+        assert!(
+            args.windows(2).any(|w| w[0] == "-ss" && w[1] == "0.500"),
+            "args = {args:?}"
+        );
+        let fc = audio_chain(&args);
+        assert!(fc.contains("atrim=start=0.000"), "链内不再裁头: {fc}");
         assert!(fc.contains("adelay=1000:all=1"), "fc = {fc}");
     }
 }
