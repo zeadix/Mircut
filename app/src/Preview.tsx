@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type { ChromaKey, Clip, ClipAnimKind, ColorGrade, Document, FxRect, LutApply, Mask, TextClipData, Transition } from "./types";
 import { sourceSecsAt, valueAt } from "./anim";
 import { Crosshair, FrameCorners, Magnet, ChartLine } from "@phosphor-icons/react";
+import { perfMarkCacheHit, perfMarkDropped, perfMarkFetch, perfMarkLatency, perfMarkShown } from "./perfStats";
+import { PerfOverlay } from "./PerfOverlay";
 
 /// 跨实例共享的层帧在途/最近结果:画布与播放器两个 Preview 同时挂载,
 /// 同 (path|fx, 桶) 只发一次 invoke,双方共用同一结果(此前重复取帧 ×2)。
@@ -646,8 +648,10 @@ const [url, setUrl] = useState<string | null>(null);
       const key = `${l.path}|${l.fxSig}`;
       const hit = cachedFrame(key, bucket);
       if (hit) {
+        perfMarkCacheHit();
         next[l.clipId] = hit;
       } else {
+        perfMarkFetch();
         try {
           // fx(抠像/调色/LUT)烧进帧;抠像输出 PNG 保留 alpha,前端层叠即所见
           // 跨实例共享:另一 Preview 实例已请求同帧则直接复用其结果
@@ -684,10 +688,13 @@ const [url, setUrl] = useState<string | null>(null);
       }
     };
     const doFetch = async (ls: Layer[]) => {
+      const t0 = performance.now();
       const next: Record<string, string> = {};
       const masks: Record<string, string> = {};
       await Promise.all(ls.map((l) => fetchOne(l, next, masks)));
       if (fetchGenRef.current !== gen) return;
+      perfMarkLatency(performance.now() - t0);
+      perfMarkShown();
       setLayerUrls(next);
       setMaskUrls(masks);
       // 播放预取:前方 3 桶提前解码入缓存(fire-and-forget;缓存写入永不过期)
@@ -699,6 +706,7 @@ const [url, setUrl] = useState<string | null>(null);
             const ahead = l.secs + step * i;
             const bucket = Math.round(ahead * 20);
             if (cachedFrame(`${l.path}|${l.fxSig}`, bucket)) continue;
+            perfMarkFetch();
             void invoke<SeekResp>("preview_asset_frame", { path: l.path, secs: ahead, fx: l.fx, assetId: l.assetId })
               .then((r: SeekResp) => {
                 if (r.jpeg_path) {
@@ -731,6 +739,7 @@ const [url, setUrl] = useState<string | null>(null);
       latest.current.t = liveT;
       const live = computeLayers(liveT);
       const key = live.map((l) => `${l.clipId}:${Math.round(l.secs * playStateRef.current.bucketRate)}`).join("|");
+      if (key !== lastKey && inFlight) perfMarkDropped(); // 播放头进了新桶但取帧没跟上
       if (key !== lastKey && !inFlight) {
         lastKey = key;
         inFlight = true;
@@ -1170,6 +1179,7 @@ const [url, setUrl] = useState<string | null>(null);
         overflow: "hidden",
         cursor: spaceHeld ? "grab" : undefined,
       }}
+      data-preview-stage-root={variant}
       onMouseDown={(e) => {
         // 按住空格(手型):预览面板任意处按下拖拽 = 平移画布视口
         if (!spaceHeld || e.button !== 0) return;
@@ -1196,6 +1206,8 @@ const [url, setUrl] = useState<string | null>(null);
       }}
       onMouseLeave={() => setProgressHover(false)}
     >
+      {/* 性能覆盖层:仅主画布挂载(VEDITOR_PERF=1 / mock ?perf=1 时可见) */}
+      {variant === "canvas" && <PerfOverlay />}
 
       {/* 播放条:player 形态专属(播放器风格常显,点击/拖拽 seek,与时间轴帧同步) */}
       {isPlayer && totalTicks > 0 && (

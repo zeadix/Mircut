@@ -724,6 +724,20 @@ function mockInvoke(cmd: string, args: Record<string, unknown> = {}): unknown {
       return true;
     case "download_update":
       return "/tmp/veditor-mock-installer";
+    case "perf_snapshot": {
+      // mock:B0 性能覆盖层仅在 URL 带 ?perf=1 时出现(真机由 VEDITOR_PERF=1 决定)
+      const on = new URLSearchParams(window.location.search).has("perf");
+      const zero = { files: 0, bytes: 0 };
+      return {
+        perf_enabled: on,
+        render_mode: "proxy",
+        proxy_ready: 0,
+        proxy_total: 1,
+        frame_cache: zero,
+        rt_cache: zero,
+        media_cache: zero,
+      };
+    }
     default:
       // 未列出的命令静默成功,保证前端不炸
       console.warn("[mockTauri] 未实现的命令:", cmd);

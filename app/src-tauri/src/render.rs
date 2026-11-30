@@ -164,3 +164,85 @@ pub(crate) fn set_comp_size(width: u32, height: u32, state: State<'_, AppState>)
     inner.doc.height = height.clamp(16, 8192);
     true
 }
+
+/// 磁盘缓存目录统计(递归:文件数 + 字节)。
+#[derive(Serialize)]
+pub(crate) struct CacheDirStat {
+    pub(crate) files: u64,
+    pub(crate) bytes: u64,
+}
+
+fn dir_stat(dir: &std::path::Path) -> CacheDirStat {
+    let mut st = CacheDirStat { files: 0, bytes: 0 };
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_file() => {
+                    st.files += 1;
+                    st.bytes += m.len();
+                }
+                Ok(m) if m.is_dir() => {
+                    let sub = dir_stat(&e.path());
+                    st.files += sub.files;
+                    st.bytes += sub.bytes;
+                }
+                _ => {}
+            }
+        }
+    }
+    st
+}
+
+/// 性能面板快照(B0 覆盖层数据源,2s 轮询一次):
+/// VEDITOR_PERF 开关、渲染模式、代理就绪度、各磁盘缓存占用。
+#[derive(Serialize)]
+pub(crate) struct PerfSnapshot {
+    /// VEDITOR_PERF=1 时前端显示性能覆盖层
+    pub(crate) perf_enabled: bool,
+    pub(crate) render_mode: String,
+    pub(crate) proxy_ready: usize,
+    pub(crate) proxy_total: usize,
+    pub(crate) frame_cache: CacheDirStat,
+    pub(crate) rt_cache: CacheDirStat,
+    pub(crate) media_cache: CacheDirStat,
+}
+
+#[tauri::command(async)]
+pub(crate) fn perf_snapshot(state: State<'_, AppState>) -> PerfSnapshot {
+    // 锁内只读文档/模式,目录递归统计在锁外(避免 2s 轮询与命令互斥)
+    let (render_mode, video_asset_ids) = {
+        let inner = state.inner.lock().unwrap();
+        let mode = match inner.render_mode {
+            RenderMode::Proxy => "proxy",
+            RenderMode::Realtime => "realtime",
+        };
+        (
+            mode.to_string(),
+            inner
+                .doc
+                .assets
+                .iter()
+                .filter(|a| a.has_video)
+                .map(|a| a.id.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let tmp = std::env::temp_dir();
+    let media_dir = tmp.join("veditor-media-cache");
+    let is_ready = |id: &str| {
+        media_dir
+            .join(format!("proxy_{id}.mp4"))
+            .metadata()
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    };
+    PerfSnapshot {
+        perf_enabled: std::env::var("VEDITOR_PERF").is_ok_and(|v| v == "1" || v == "true"),
+        render_mode,
+        proxy_ready: video_asset_ids.iter().filter(|id| is_ready(id)).count(),
+        proxy_total: video_asset_ids.len(),
+        frame_cache: dir_stat(&tmp.join("veditor-render-cache")),
+        rt_cache: dir_stat(&tmp.join("veditor-render-cache-rt")),
+        media_cache: dir_stat(&media_dir),
+    }
+}

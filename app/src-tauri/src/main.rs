@@ -585,6 +585,7 @@ fn main() {
             realtime_frame,
             set_render_mode,
             set_comp_size,
+            perf_snapshot,
             set_audio_fx,
             set_lut,
             freeze_frame,

@@ -917,3 +917,40 @@ fieldset legend {
   background: var(--line-strong);
   margin: 0 4px;
 }
+
+/* 性能覆盖层(M0-B0):VEDITOR_PERF=1 时预览左下角,开发/验收用 */
+.perf-overlay {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  z-index: 40;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  color: var(--text);
+  font: 11px/1.7 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  pointer-events: auto;
+  user-select: none;
+}
+.perf-overlay-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+}
+.perf-overlay-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim, var(--text));
+  font: inherit;
+  cursor: pointer;
+}
+.perf-overlay-actions button:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
