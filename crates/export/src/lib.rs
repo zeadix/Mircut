@@ -1082,11 +1082,13 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                 // C6:黑底画布时长 = 全部视频内容最大出点(含画中画/贴纸/
                 // 文字超出主轨末尾的部分;此前只看主轨导致截断)
                 let tl_total: f64 = {
-                    let main_end = clips
-                        .last()
-                        .map(|c| c.start + c.duration)
-                        .map(|t| doc.timebase.secs(t))
-                        .unwrap_or(0.0);
+                    // 全量内容末尾:所有轨的所有片段(含上层 overlay 与纯音频)——
+                    // 此前只看主轨末尾,压在片尾的上层轨块被整体截断
+                    let main_end = doc
+                        .clips
+                        .iter()
+                        .map(|c| doc.timebase.secs(c.start + c.duration))
+                        .fold(0.0_f64, f64::max);
                     let extra_end = doc
                         .image_overlays
                         .iter()
