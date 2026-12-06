@@ -7,4 +7,6 @@ app/dist
 .zcode/
 app/test-results/
 app/playwright-report/
-app/test-results/
+
+# Playwright 状态文件(曾误入库)
+test-results/
