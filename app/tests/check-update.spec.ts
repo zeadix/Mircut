@@ -1,3 +1,4 @@
+import { APP_VERSION } from "../src/version";
 import { test, expect } from "@playwright/test";
 
 /**
@@ -79,7 +80,7 @@ test("取消工程另存时不调用安装，保存成功后才提交安装请�
 test("版本按钮常驻，弹出更新说明，按顺序下载及请求安装", async ({page}) => {
   await page.goto("/?home&update=available");
   const entry = page.locator(".update-entry");
-  await expect(entry).toContainText("v0.2.0");
+  await expect(entry).toContainText("v" + APP_VERSION);
   await expect(entry).toContainText("有更新");
   await entry.click();
   await expect(page.getByText(/曲线变速与速度关键帧/)).toBeVisible();
@@ -99,7 +100,7 @@ test("版本按钮常驻，弹出更新说明，按顺序下载及请求安装",
 test("无更新时编辑器仍显示版本号与更新入口", async ({page}) => {
   await page.goto("/");
   const entry = page.locator(".editor-header .update-entry");
-  await expect(entry).toContainText("v0.2.0");
+  await expect(entry).toContainText("v" + APP_VERSION);
   await expect(entry).toContainText("检查更新");
   for (const width of [1440,1280,1024,960]) {
     await page.setViewportSize({width,height:720});

@@ -242,7 +242,7 @@ mod tests {
         let mut edit = plan(&d, &[1].into(), &[2].into()).unwrap();
         edit.apply(&mut d);
         assert_eq!(d.clips.len(), 6);
-        for pair in d.clips.chunks_exact(3) {
+        for pair in d.clips.as_chunks::<3>().0 {
             assert_eq!(
                 pair.iter()
                     .map(|c| (c.start, c.duration))
@@ -332,7 +332,7 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(video.stdout.len(), 60 * 3);
-        for (i, px) in video.stdout.chunks_exact(3).enumerate() {
+        for (i, px) in video.stdout.as_chunks::<3>().0.iter().enumerate() {
             assert!(px[1] < 25);
             assert_eq!(px[2] > 180, i >= 30);
         }
@@ -345,7 +345,9 @@ mod tests {
         assert!(audio.stdout.len() >= 63000);
         assert!(audio
             .stdout
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .all(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs() < 100));
         std::fs::remove_file(out).unwrap();
         std::fs::remove_file(file).unwrap();

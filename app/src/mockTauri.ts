@@ -1,3 +1,4 @@
+import { APP_VERSION } from "./version";
 /**
  * Tauri IPC 内存 mock(仅 VITE_MOCK_TAURI=1 时启用,Playwright 冒烟测试用)。
  * 覆盖前端实际调用的命令,提供最小文档模型,让真实 UI 走通
@@ -997,8 +998,8 @@ function mockInvoke(cmd: string, args: Record<string, unknown> = {}): unknown {
         updateAvailable: !!mode,
         canInstall: mode !== "manual",
         history: [{version:"0.1.0", date:"", changes:["首次发布"]}],
-        latest: mode ? "0.3.0" : "0.2.0",
-        current: "0.2.0",
+        latest: mode ? "0.3.0" : APP_VERSION,
+        current: APP_VERSION,
         date: "",
         changes: ["新增: 曲线变速与速度关键帧", "修复: 时间轴拖动卡顿"],
         changesEn: ["mock release notes"],

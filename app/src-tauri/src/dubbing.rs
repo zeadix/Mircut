@@ -379,7 +379,9 @@ mod tests {
         let audible = |start: i64, end: i64| {
             let offset = |tick| (doc.timebase.secs(tick) * 16000.).round() as usize * 2;
             decode.stdout[offset(start)..offset(end)]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .any(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs() > 500)
         };
         assert!(!audible(0, 14));

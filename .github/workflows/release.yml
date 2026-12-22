@@ -53,6 +53,9 @@ jobs:
           cache-dependency-path: app/pnpm-lock.yaml
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.96.0"
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
 
@@ -105,6 +108,8 @@ jobs:
           cache-dependency-path: app/pnpm-lock.yaml
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.96.0"
 
       - uses: Swatinem/rust-cache@v2
 
@@ -138,6 +143,8 @@ jobs:
   build-macos:
     if: ${{ !inputs.sync_tag }}
     runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v4
 
@@ -152,6 +159,8 @@ jobs:
           cache-dependency-path: app/pnpm-lock.yaml
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.96.0"
 
       - uses: Swatinem/rust-cache@v2
 

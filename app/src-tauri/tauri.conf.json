@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MirCut",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "identifier": "com.veditor.app",
   "plugins": {
     "updater": {
@@ -52,6 +52,9 @@
     "shortDescription": "MirCut 镜刻 - 开源专业视频剪辑器",
     "longDescription": "MirCut(镜刻)是基于 Rust/Tauri/FFmpeg 的开源桌面视频编辑器,支持多轨剪辑、关键帧动画、蒙版、混合模式、字幕/ASR、导出等。",
     "copyright": "Copyright © 2026 VEditor contributors",
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
     "linux": {
       "deb": {
         "depends": [

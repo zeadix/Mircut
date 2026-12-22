@@ -28,9 +28,9 @@ fn analyze(pcm: &[u8]) -> Rhythm {
     let mut low = 0.0_f64;
     let mut previous = [0.; 3];
     let mut flux = Vec::new();
-    for window in pcm.chunks_exact(160) {
+    for window in pcm.as_chunks::<160>().0 {
         let mut energy = [0.; 3];
-        for pair in window.chunks_exact(2) {
+        for pair in window.as_chunks::<2>().0 {
             let x = i16::from_le_bytes([pair[0], pair[1]]) as f64 / 32768.;
             low += 0.14 * (x - low);
             for (sum, v) in energy.iter_mut().zip([low, x, x - low]) {

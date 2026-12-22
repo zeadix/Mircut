@@ -38,7 +38,7 @@ pub(crate) struct Sample {
 fn measure(rgb: &[u8]) -> Sample {
     let mut colors = vec![0u32; 16 * 9 * 3];
     let mut y = vec![0.; W * H];
-    for (i, p) in rgb.chunks_exact(3).enumerate() {
+    for (i, p) in rgb.as_chunks::<3>().0.iter().enumerate() {
         let k = ((i / W / 6) * 16 + (i % W) / 6) * 3;
         for ch in 0..3 {
             colors[k + ch] += p[ch] as u32;

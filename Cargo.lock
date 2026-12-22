@@ -4839,7 +4839,7 @@ dependencies = [
 
 [[package]]
 name = "veditor-ai"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "hound",
@@ -4852,7 +4852,7 @@ dependencies = [
 
 [[package]]
 name = "veditor-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4878,7 +4878,7 @@ dependencies = [
 
 [[package]]
 name = "veditor-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "criterion",
  "serde",
@@ -4887,7 +4887,7 @@ dependencies = [
 
 [[package]]
 name = "veditor-export"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "criterion",
@@ -4898,7 +4898,7 @@ dependencies = [
 
 [[package]]
 name = "veditor-media"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -4908,7 +4908,7 @@ dependencies = [
 
 [[package]]
 name = "veditor-render"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "veditor-core",

@@ -2913,12 +2913,23 @@ mod tests {
             assert_eq!(decoded.stdout.len(), 90 * 160 * 3 * 30);
             if channel == 1 {
                 let size = 90 * 160 * 3;
-                assert!(decoded.stdout[..size].chunks_exact(3).all(|p| p[0] > 190));
+                assert!(decoded.stdout[..size]
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .all(|p| p[0] > 190));
                 assert!(decoded.stdout[29 * size..]
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .all(|p| p[2] > 190));
             } else {
-                assert!(decoded.stdout.chunks_exact(3).all(|px| px[channel] > 190));
+                assert!(decoded
+                    .stdout
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .all(|px| px[channel] > 190));
             }
         }
         for file in ["split.mp4", "out.mp4"] {
@@ -5393,7 +5404,9 @@ mod audio_offset_tests {
                 .stdout;
             let peak = |t: usize| {
                 bytes[t * 32..(t + 80) * 32]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|x| i16::from_le_bytes([x[0], x[1]]).unsigned_abs())
                     .max()
                     .unwrap() as f64
