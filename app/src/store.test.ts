@@ -1,4 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import * as api from "./api";
+import type { Document } from "./types";
 import { useEditor, normalizeDocForTest } from "./store";
 
 describe("editor store", () => {
@@ -60,5 +62,34 @@ describe("editor store", () => {
   });
 });
 
-// 防 vi 未用告警(vitest 需要 import 才能作用)
-void vi;
+it("等待最新工程并丢弃在途旧结果，连续编辑不跳过刷新", async () => {
+  const initial: Document = { timebase: {num: 30, den: 1}, tracks: [], clips: [], assets: [] };
+  const restored = { ...initial, width: 1920 };
+  let finish!: (d: Document) => void;
+  const pending = new Promise<Document>(resolve => { finish = resolve; });
+  const read = vi.spyOn(api, "getDocument")
+    .mockReturnValueOnce(pending)
+    .mockResolvedValueOnce(restored)
+    .mockResolvedValueOnce(initial);
+  const published: Document[] = [];
+  const unsubscribe = useEditor.subscribe((s, prev) => {
+    if (s.doc && s.doc !== prev.doc) published.push(s.doc);
+  });
+  try {
+    const refresh = useEditor.getState().refresh;
+    const first = refresh();
+    await Promise.resolve();
+    expect(read).toHaveBeenCalledTimes(1);
+    const second = refresh();
+    const third = refresh();
+    finish(initial);
+    await Promise.all([first, second, third]);
+    expect(published).toEqual([restored]);
+    expect(read).toHaveBeenCalledTimes(2);
+    await refresh();
+    expect(published).toEqual([restored, initial]);
+  } finally {
+    unsubscribe();
+    read.mockRestore();
+  }
+});

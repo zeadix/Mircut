@@ -48,6 +48,9 @@ jobs:
           npx playwright install --with-deps chromium
           pnpm test:e2e
 
+      - name: R2 发布与保留策略
+        run: python3 -m unittest discover -s scripts -p test_r2_release.py
+
       - name: Rust 格式检查
         run: cargo fmt --all -- --check
 

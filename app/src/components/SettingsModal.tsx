@@ -10,16 +10,17 @@ import {
 } from "../settings";
 import { THEME_NAMES, applyTheme, setGlassEffect, type Theme } from "../theme";
 
-export type SettingsTabKey = "appearance" | "timeline" | "shortcuts";
+export type SettingsTabKey = "appearance" | "timeline" | "shortcuts" | "updates";
 
 export interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
   /** 打开时定位的 tab(菜单直达;null = 记住上次)。 */
+  updates: React.ReactNode;
   initialTab?: SettingsTabKey | null;
 }
 
-const ACCENTS = ["#4ec9ff", "#7c6cff", "#4fd6b8", "#e0a458", "#ff7b9c"];
+const ACCENTS = ["#d13c2d", "#23665d", "#305db4", "#7651aa", "#a63a68"];
 const FONTS: { label: string; value: string }[] = [
   { label: "系统默认", value: "" },
   { label: "无衬线 Sans", value: "'Helvetica Neue', Arial, sans-serif" },
@@ -29,12 +30,12 @@ const FONTS: { label: string; value: string }[] = [
 
 const THEME_PREVIEW: Record<string, { a: string; b: string; c: string }> = {
   dark: { a: "#0d0d0f", b: "#1c1c20", c: "#f5b544" },
-  light: { a: "#e9e9ec", b: "#ffffff", c: "#eb9f1f" },
+  light: { a: "#f0f1f4", b: "#ffffff", c: "#fa5342" },
   film: { a: "#110e0b", b: "#211c17", c: "#ffb454" },
 };
 
 /** 设置弹窗:左侧 tab(外观/时间轴/快捷键),右侧内容。 */
-export default function SettingsModal({ open, onClose, initialTab = null }: SettingsModalProps) {
+export default function SettingsModal({ open, onClose, updates, initialTab = null }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTabKey>("appearance");
   const settings = useAppSettings();
   const set = settings.set;
@@ -49,6 +50,11 @@ export default function SettingsModal({ open, onClose, initialTab = null }: Sett
   const [recording, setRecording] = useState<string | null>(null);
   const [conflict, setConflict] = useState<string | null>(null);
   useEffect(() => {
+    if (!open || tab !== "shortcuts") {
+      setRecording(null);
+      setConflict(null);
+      return;
+    }
     if (!recording) return;
     setShortcutCapturing(true);
     const onKey = (e: KeyboardEvent) => {
@@ -76,39 +82,32 @@ export default function SettingsModal({ open, onClose, initialTab = null }: Sett
       window.removeEventListener("keydown", onKey, true);
       setShortcutCapturing(false);
     };
-  }, [recording, settings, lang]);
+  }, [open, tab, recording, settings, lang]);
 
   const tabs: { key: SettingsTabKey; label: string }[] = [
     { key: "appearance", label: lang === "en" ? "Appearance" : "外观" },
     { key: "timeline", label: lang === "en" ? "Timeline" : "时间轴" },
+    { key: "updates", label: lang === "en" ? "Updates" : "软件更新" },
     { key: "shortcuts", label: lang === "en" ? "Shortcuts" : "快捷键" },
   ];
 
   return (
-    <Modal open={open} title={lang === "en" ? "Settings" : "设置"} footer={null} onCancel={onClose} width={640} styles={{ body: { padding: 0 } }}>
-      <div style={{ display: "flex", minHeight: 340 }}>
-        <div style={{ width: 120, borderRight: "1px solid var(--border)", padding: "10px 0", flexShrink: 0 }}>
-          {tabs.map((t) => (
-            <div
-              key={t.key}
-              onClick={() => setTab(t.key)}
-              style={{
-                padding: "8px 16px", fontSize: 12, cursor: "pointer",
-                color: tab === t.key ? "var(--primary)" : "var(--text)",
-                background: tab === t.key ? "var(--surface)" : "transparent",
-                borderLeft: tab === t.key ? "2px solid var(--primary)" : "2px solid transparent",
-              }}
-            >
+    <Modal className="settings-window" open={open} title={lang === "en" ? "Settings" : "设置"} footer={null} onCancel={onClose} width={680}>
+      <div className="settings-body">
+        <nav aria-label={lang === "en" ? "Preferences" : "设置分类"}>
+          {tabs.map(t => (
+            <button key={t.key} className="btn" aria-pressed={tab === t.key} onClick={() => setTab(t.key)}>
               {t.label}
-            </div>
+            </button>
           ))}
-        </div>
-        <div style={{ flex: 1, padding: "14px 18px", minWidth: 0 }}>
+        </nav>
+        <div className="settings-page" key={tab}>
+          {tab === "updates" && updates}
           {tab === "appearance" && (
             <div>
               <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 10 }}>主题</div>
               <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
-                {(["dark", "light", "film"] as Theme[]).map((name) => {
+                {(["light", "dark", "film"] as Theme[]).map((name) => {
                   const meta = THEME_NAMES[name];
                   const active = settings.theme === name;
                   const pv = THEME_PREVIEW[name];
@@ -116,18 +115,13 @@ export default function SettingsModal({ open, onClose, initialTab = null }: Sett
                     <button
                       key={name}
                       onClick={() => { settings.set({ theme: name }); applyTheme(name); }}
-                      style={{
-                        width: 108, padding: 10, cursor: "pointer", textAlign: "left",
-                        border: active ? "2px solid var(--primary)" : "1px solid var(--border)",
-                        borderRadius: 8, background: "var(--card)",
-                      }}
+                      className="btn theme-choice"
+                      aria-pressed={active}
                     >
-                      <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
-                        <span style={{ width: 18, height: 26, borderRadius: 3, background: pv.a }} />
-                        <span style={{ width: 18, height: 26, borderRadius: 3, background: pv.b }} />
-                        <span style={{ width: 18, height: 26, borderRadius: 3, background: pv.c }} />
-                      </div>
-                      <span style={{ fontSize: 11 }}>{meta.zh}</span>
+                      <span className="theme-swatch" aria-hidden="true" style={{background:pv.a}}>
+                        <i style={{background:pv.b}} /><i style={{background:pv.b}} /><i style={{background:pv.c}} />
+                      </span>
+                      {lang === "en" ? meta.en : meta.zh}
                     </button>
                   );
                 })}
@@ -143,13 +137,14 @@ export default function SettingsModal({ open, onClose, initialTab = null }: Sett
                   }}
                 />
                 <span style={{ fontSize: 12 }}>毛玻璃效果</span>
-                <span style={{ fontSize: 10, color: "var(--text-dim)", marginLeft: "auto" }}>顶栏/弹窗/浮窗背景模糊;低性能设备建议关闭</span>
+                <span style={{ fontSize: 10, color: "var(--text-dim)", marginLeft: "auto" }}>模糊顶栏和弹窗背景，低性能设备建议关闭</span>
               </label>
               <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 10 }}>主色</div>
               <div style={{ display: "flex", gap: 8, marginBottom: 16, alignItems: "center", flexWrap: "wrap" }}>
                 {ACCENTS.map((c) => (
                   <button
                     key={c}
+                    aria-pressed={settings.accent === c}
                     onClick={() => settings.set({ accent: c })}
                     aria-label={`主色 ${c}`}
                     style={{
@@ -160,7 +155,7 @@ export default function SettingsModal({ open, onClose, initialTab = null }: Sett
                 ))}
                 <input
                   type="color"
-                  value={settings.accent || "#4ec9ff"}
+                  value={settings.accent || (settings.theme === "light" ? "#d13c2d" : THEME_PREVIEW[settings.theme].c)}
                   onChange={(e) => settings.set({ accent: e.target.value })}
                   style={{ width: 26, height: 24, padding: 0, border: "1px solid var(--border)", borderRadius: 4, background: "none" }}
                   title="自定义主色"
@@ -172,7 +167,7 @@ export default function SettingsModal({ open, onClose, initialTab = null }: Sett
                 {FONTS.map((f) => (
                   <button
                     key={f.value}
-                    className={`btn sm${settings.fontFamily === f.value ? " primary" : ""}`}
+                    className="btn sm" aria-pressed={settings.fontFamily === f.value}
                     style={{ fontFamily: f.value || undefined }}
                     onClick={() => settings.set({ fontFamily: f.value })}
                   >

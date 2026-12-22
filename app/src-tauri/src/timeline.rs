@@ -1,12 +1,12 @@
 #![allow(clippy::field_reassign_with_default)] // 惯用写法:Default 后逐字段配置(大量测试/迁移代码)
 //! 时间轴:片段/轨道/标记/撤销重做/拖放/修剪命令(自动拆分自 main.rs)。
+use crate::state::EditorState as State;
 use crate::state::{file_track_fixup_commands, AppState, Inner};
 use crate::util::uuid_of;
-use tauri::State;
 use veditor_core::{
     AddClip, AddMarker, AddTrack, Asset, AssetRef, Clip, Command, Compound, DetachAudio, Document,
-    FreezeFrame, Marker, RemoveClip, RemoveMarker, RemoveTrack, ReorderTrack, RippleDelete,
-    SetClipAudio, SetSpeed, SetTrackFlags, SplitClip, TextClipData, Ticks, Track, TrackKind,
+    FreezeFrame, Marker, RemoveClip, RemoveMarker, RemoveTrack, ReorderTrack, SetClipAudio,
+    SetSpeed, SetTrackFlags, SplitClip, TextClipData, Ticks, Track, TrackKind,
 };
 use veditor_render::Renderer;
 
@@ -42,6 +42,7 @@ pub(crate) fn undo(state: State<'_, AppState>) -> bool {
     };
     if ok {
         inner.sync_renderers();
+        inner.autosave();
     }
     ok
 }
@@ -56,6 +57,7 @@ pub(crate) fn redo(state: State<'_, AppState>) -> bool {
     };
     if ok {
         inner.sync_renderers();
+        inner.autosave();
     }
     ok
 }
@@ -112,22 +114,82 @@ pub(crate) fn add_clip(
     Ok(clip)
 }
 
-#[tauri::command]
-pub(crate) fn remove_clip(clip_id: String, state: State<'_, AppState>) -> bool {
-    let mut inner = state.inner.lock().unwrap();
-    inner.exec(Box::new(RemoveClip::new(clip_id)));
-    true
+// 同轨同区间内的画面与原声是一组。绝不按素材名批量联动。
+fn group<'a>(doc: &'a Document, id: &str) -> Result<Vec<&'a Clip>, String> {
+    let clip = doc.clip(id).ok_or("片段已移除")?;
+    if doc.track(&clip.track_id).ok_or("轨道已移除")?.locked {
+        return Err("轨道已锁定".into());
+    }
+    let mut result = vec![clip];
+    for sid in split_siblings(doc, id) {
+        result.push(doc.clip(&sid).ok_or("原声已移除")?);
+    }
+    if result.len() > 2 {
+        return Err("原声配对不明确，请先检查轨道".into());
+    }
+    Ok(result)
+}
+
+fn deletion(doc: &Document, ids: &[String], ripple: bool) -> Result<Compound, String> {
+    use std::collections::BTreeSet;
+    let mut removed = BTreeSet::new();
+    let mut ranges = BTreeSet::new();
+    for id in ids {
+        for c in group(doc, id)? {
+            removed.insert(c.id.clone());
+            ranges.insert((c.track_id.clone(), c.start, c.end()));
+        }
+    }
+    if removed.is_empty() {
+        return Err("请选择片段".into());
+    }
+    if doc
+        .transitions
+        .iter()
+        .any(|t| removed.contains(&t.left_clip_id) || removed.contains(&t.right_clip_id))
+    {
+        return Err("请先移除关联转场".into());
+    }
+    let mut edits: Vec<Box<dyn Command>> = vec![];
+    for c in &doc.clips {
+        if removed.contains(&c.id) {
+            edits.push(Box::new(RemoveClip::new(c.id.clone())));
+        } else if ripple {
+            let shift: i64 = ranges
+                .iter()
+                .filter(|(track, _, end)| track == &c.track_id && *end <= c.start)
+                .map(|(_, a, b)| b - a)
+                .sum();
+            if shift > 0 {
+                edits.push(Box::new(veditor_core::MoveClip::new(
+                    c.id.clone(),
+                    c.start - shift,
+                    c.track_id.clone(),
+                )));
+            }
+        }
+    }
+    Ok(Compound::new("删除所选片段", edits))
 }
 
 #[tauri::command]
-pub(crate) fn remove_clips(clip_ids: Vec<String>, state: State<'_, AppState>) -> bool {
+pub(crate) fn remove_clip(
+    clip_id: String,
+    ripple: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    remove_clips(vec![clip_id], ripple, state)
+}
+#[tauri::command]
+pub(crate) fn remove_clips(
+    clip_ids: Vec<String>,
+    ripple: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
     let mut inner = state.inner.lock().unwrap();
-    let cmds: Vec<Box<dyn Command>> = clip_ids
-        .iter()
-        .map(|id| Box::new(RemoveClip::new(id.clone())) as Box<dyn Command>)
-        .collect();
-    inner.exec(Box::new(Compound::new("批量删除片段", cmds)));
-    true
+    let edit = deletion(&inner.doc, &clip_ids, ripple.unwrap_or(false))?;
+    inner.exec(Box::new(edit));
+    Ok(true)
 }
 
 #[tauri::command]
@@ -216,19 +278,25 @@ fn apply_scene_splits(
     times: Vec<f64>,
 ) -> usize {
     let tb_num = inner.doc.timebase.num as f64 / inner.doc.timebase.den as f64;
+    if group(&inner.doc, clip_id).is_err() {
+        return 0;
+    }
+    let mut cmds: Vec<Box<dyn Command>> = vec![];
     let mut count = 0;
     for t in times.into_iter().rev() {
         let pos = start + (t * tb_num).round() as Ticks;
         if pos > start && pos < start + duration {
             let sibs = split_siblings(&inner.doc, clip_id);
-            let mut cmds: Vec<Box<dyn Command>> =
-                vec![Box::new(SplitClip::new(clip_id.to_string(), pos))];
+            cmds.push(Box::new(SplitClip::new(clip_id.to_string(), pos)));
             for sid in sibs {
                 cmds.push(Box::new(SplitClip::new(sid, pos)));
             }
-            inner.exec(Box::new(veditor_core::Compound::new("场景分割", cmds)));
+
             count += 1;
         }
+    }
+    if count > 0 {
+        inner.exec(Box::new(Compound::new("场景分割", cmds)));
     }
     count
 }
@@ -252,6 +320,8 @@ fn audio_write_target(doc: &Document, clip_id: &str) -> String {
                 && x.track_id == c.track_id
                 && x.lane == Some(veditor_core::Lane::Audio)
                 && x.asset.asset_id == c.asset.asset_id
+                && x.start == c.start
+                && x.duration == c.duration
                 && (x.asset.source_in - c.asset.source_in).abs() < 1e-6
                 && (x.asset.source_out - c.asset.source_out).abs() < 1e-6
         })
@@ -262,6 +332,14 @@ fn audio_write_target(doc: &Document, clip_id: &str) -> String {
 #[tauri::command]
 pub(crate) fn split_clip(clip_id: String, pos: Ticks, state: State<'_, AppState>) -> bool {
     let mut inner = state.inner.lock().unwrap();
+    if !inner
+        .doc
+        .clip(&clip_id)
+        .is_some_and(|c| pos > c.start && pos < c.end())
+        || group(&inner.doc, &clip_id).is_err()
+    {
+        return false;
+    }
     let sib_ids = split_siblings(&inner.doc, &clip_id);
     if inner.doc.clip(&clip_id).is_none() && sib_ids.is_empty() {
         return false;
@@ -348,44 +426,15 @@ pub(crate) fn move_clip(
     lane: Option<String>,
     state: State<'_, AppState>,
 ) -> bool {
-    let mut inner = state.inner.lock().unwrap();
-    // 换轨时同步半区(视频区/音频区):跨轨拖到音频区 = 音频块(可撤销)
-    let lane_val = lane.as_deref().map(|l| match l {
-        "Audio" => veditor_core::Lane::Audio,
-        _ => veditor_core::Lane::Video,
-    });
-    let is_file_target = inner
-        .doc
-        .track(&new_track_id)
-        .is_some_and(|t| t.kind == TrackKind::File);
-    // 模拟应用,计算 File 轨块级修正(与移动合并为一个原子 Compound)
-    let mut sim = inner.doc.clone();
-    if let Some(c) = sim.clips.iter_mut().find(|c| c.id == clip_id) {
-        c.start = new_start;
-        c.track_id = new_track_id.clone();
-        if let Some(lv) = lane_val {
-            c.lane = Some(lv);
-        }
-    }
-    let mut cmds: Vec<Box<dyn Command>> = Vec::new();
-    let mut cmd = veditor_core::MoveClip::new(clip_id.clone(), new_start, new_track_id.clone());
-    if let (Some(lv), true) = (lane_val, is_file_target) {
-        cmd = cmd.with_lane(Some(lv));
-    }
-    cmds.push(Box::new(cmd));
-    if is_file_target {
-        cmds.extend(file_track_fixup_commands(
-            &sim,
-            &new_track_id,
-            std::slice::from_ref(&clip_id),
-        ));
-    }
-    inner.exec(Box::new(veditor_core::Compound::new("移动片段", cmds)));
-    if !is_file_target {
-        // 磁吸推挤:消除落点重叠(moved 保位,按块所在 lane 分别调度)
-        inner.schedule_track(&new_track_id, Some(&clip_id));
-    }
-    true
+    move_clips(
+        vec![MoveEntry {
+            clip_id,
+            new_start,
+            new_track_id,
+            lane,
+        }],
+        state,
+    )
 }
 
 /// 批量移动(组合命令):多选组拖拽/文件块移动,一次撤销整体回退。
@@ -394,6 +443,41 @@ pub(crate) fn move_clip(
 #[tauri::command]
 pub(crate) fn move_clips(entries: Vec<MoveEntry>, state: State<'_, AppState>) -> bool {
     let mut inner = state.inner.lock().unwrap();
+    if entries.is_empty() {
+        return false;
+    }
+    let mut moves = std::collections::BTreeMap::new();
+    for e in entries {
+        if e.new_start < 0 || inner.doc.track(&e.new_track_id).is_none_or(|t| t.locked) {
+            return false;
+        }
+        let Ok(pair) = group(&inner.doc, &e.clip_id) else {
+            return false;
+        };
+        for c in &pair {
+            if let Some(old) = moves.get(&c.id) {
+                let old: &MoveEntry = old;
+                if old.new_track_id != e.new_track_id || old.new_start != e.new_start {
+                    return false;
+                }
+            } else {
+                moves.insert(
+                    c.id.clone(),
+                    MoveEntry {
+                        clip_id: c.id.clone(),
+                        new_start: e.new_start,
+                        new_track_id: e.new_track_id.clone(),
+                        lane: if pair.len() == 2 {
+                            None
+                        } else {
+                            e.lane.clone()
+                        },
+                    },
+                );
+            }
+        }
+    }
+    let entries: Vec<_> = moves.into_values().collect();
     // 模拟应用 entries,据此计算块级修正
     let mut sim = inner.doc.clone();
     for e in &entries {
@@ -493,7 +577,7 @@ fn fresh_track_id(doc: &veditor_core::Document, prefix: &str, seq: &mut usize) -
 }
 
 /// 生成不冲突的新 File 轨(id 唯一,名称序号与 id 一致)。
-fn fresh_file_track(doc: &veditor_core::Document, seq: &mut usize) -> Track {
+pub(crate) fn fresh_file_track(doc: &veditor_core::Document, seq: &mut usize) -> Track {
     let id = fresh_track_id(doc, "f", seq);
     let n: usize = id[1..].parse().unwrap_or(0);
     Track {
@@ -574,7 +658,6 @@ pub(crate) fn drop_text(start: Ticks, state: State<'_, AppState>) -> Result<Stri
             size_bytes: 0,
         });
     }
-    let tps = inner.doc.timebase.num / inner.doc.timebase.den.max(1);
     let mut seq = inner.doc.clips.len();
     let mut fx = veditor_core::ClipFx::default();
     // 默认文字框:宽 80%、高 = 默认字号(64px)相对 1080p 画布
@@ -589,7 +672,7 @@ pub(crate) fn drop_text(start: Ticks, state: State<'_, AppState>) -> Result<Stri
         id: next_typed_clip_id(&inner.doc, "t", &mut seq),
         track_id,
         start: start.max(0),
-        duration: 3 * tps,
+        duration: inner.doc.timebase.ticks(3.).max(1),
         asset: AssetRef {
             asset_id: aid,
             source_in: 0.0,
@@ -741,6 +824,14 @@ pub(crate) fn drop_asset(
         return Ok(id);
     }
 
+    if track_id
+        .as_deref()
+        .and_then(|id| inner.doc.track(id))
+        .is_some_and(|t| t.locked)
+    {
+        return Err("轨道已锁定".into());
+    }
+    let mut cmds: Vec<Box<dyn Command>> = Vec::new();
     // ---- 文件轨道语义 ----
     // 目标轨道解析:
     //  - "__newlayer__" -> 新建 File 轨(素材拖入时间轴缝隙)
@@ -750,7 +841,7 @@ pub(crate) fn drop_asset(
     let mut target_track = if track_id.as_deref() == Some("__newlayer__") {
         let track = fresh_file_track(&inner.doc, &mut tseq);
         let id = track.id.clone();
-        inner.exec(Box::new(AddTrack { track }));
+        cmds.push(Box::new(AddTrack { track }));
         id
     } else {
         match track_id.as_deref().and_then(|tid| {
@@ -772,7 +863,7 @@ pub(crate) fn drop_asset(
                 .unwrap_or_else(|| {
                     let track = fresh_file_track(&inner.doc, &mut tseq);
                     let id = track.id.clone();
-                    inner.exec(Box::new(AddTrack { track }));
+                    cmds.push(Box::new(AddTrack { track }));
                     id
                 }),
         }
@@ -796,7 +887,7 @@ pub(crate) fn drop_asset(
     if mismatch {
         let track = fresh_file_track(&inner.doc, &mut tseq);
         let id = track.id.clone();
-        inner.exec(Box::new(AddTrack { track }));
+        cmds.push(Box::new(AddTrack { track }));
         target_track = id;
     }
 
@@ -859,7 +950,7 @@ pub(crate) fn drop_asset(
     // 由末尾的块级修正兜底。
     let s = start.max(0);
     for (cid, new_start) in block_insert_push(&inner.doc, &target_track, s, duration) {
-        inner.exec(Box::new(veditor_core::MoveClip::new(
+        cmds.push(Box::new(veditor_core::MoveClip::new(
             cid,
             new_start,
             target_track.clone(),
@@ -868,13 +959,26 @@ pub(crate) fn drop_asset(
     let first_id = clips_to_add[0].id.clone();
     let new_ids: Vec<String> = clips_to_add.iter().map(|c| c.id.clone()).collect();
     for c in clips_to_add {
-        inner.exec(Box::new(AddClip { clip: c }));
+        cmds.push(Box::new(AddClip { clip: c }));
     }
-    // 块级修正:音视频配对对齐 + 块重叠兜底(新插入块为锚,保位)
-    for cmd in file_track_fixup_commands(&inner.doc, &target_track, &new_ids) {
-        inner.exec(cmd);
-    }
+    exec_file_batch(&mut inner, "添加素材", cmds, &target_track, &new_ids);
     Ok(first_id)
+}
+
+// 仅用于可重复 apply 的增添、移动、调速和区间命令。先在副本中计算让位，再一次提交。
+fn exec_file_batch(
+    inner: &mut Inner,
+    label: &str,
+    mut cmds: Vec<Box<dyn Command>>,
+    track: &str,
+    anchors: &[String],
+) {
+    let mut sim = inner.doc.clone();
+    for cmd in &mut cmds {
+        cmd.apply(&mut sim);
+    }
+    cmds.extend(file_track_fixup_commands(&sim, track, anchors));
+    inner.exec(Box::new(Compound::new(label, cmds)));
 }
 
 #[tauri::command]
@@ -888,6 +992,10 @@ pub(crate) fn duplicate_clip(
     let Some(src) = inner.doc.clip(&clip_id).cloned() else {
         return Err("片段不存在".into());
     };
+    group(&inner.doc, &clip_id)?;
+    if inner.doc.track(&track_id).ok_or("轨道不存在")?.locked {
+        return Err("轨道已锁定".into());
+    }
     let is_file = inner.doc.track(&track_id).map(|t| t.kind) == Some(TrackKind::File);
     // File 轨:配对兄弟一起复制(否则视频/音频拆散,块分组/渲染/命中错乱)
     let sib = if is_file {
@@ -925,8 +1033,10 @@ pub(crate) fn duplicate_clip(
     dup.asset.source_in = src.asset.source_in;
     dup.asset.source_out = src.asset.source_out;
     let mut cmds: Vec<Box<dyn Command>> = vec![Box::new(AddClip { clip: dup })];
+    let mut anchors = vec![new_id.clone()];
     if let Some(s) = sib {
         let sib_id = next_typed_clip_id(&inner.doc, clip_type_prefix(&s), &mut seq);
+        anchors.push(sib_id.clone());
         let mut sib_dup = Clip {
             id: sib_id.clone(),
             track_id: track_id.clone(),
@@ -944,11 +1054,7 @@ pub(crate) fn duplicate_clip(
         sib_dup.asset.source_out = s.asset.source_out;
         cmds.push(Box::new(AddClip { clip: sib_dup }));
     }
-    inner.exec(Box::new(veditor_core::Compound::new("复制片段", cmds)));
-    // 块级修正(新块为锚,保位;防与其他块重合)
-    for cmd in file_track_fixup_commands(&inner.doc, &track_id, std::slice::from_ref(&new_id)) {
-        inner.exec(cmd);
-    }
+    exec_file_batch(&mut inner, "复制片段", cmds, &track_id, &anchors);
     Ok(new_id)
 }
 
@@ -1024,20 +1130,29 @@ pub(crate) fn set_clip_range(
     let new_duration = (duration_secs * tps).round() as i64;
     let delta = source_in_secs - clip.asset.source_in;
     let track = clip.track_id.clone();
-    inner.exec(Box::new(veditor_core::SetClipRange::new(
-        clip_id.clone(),
-        new_start.max(0),
-        new_duration.max(1),
-        delta,
-    )));
-    if inner.doc.track(&track).map(|t| t.kind) == Some(TrackKind::File) {
-        // File 轨块级修正(配对对齐 + 重叠兜底;改动块保位)
-        for cmd in file_track_fixup_commands(&inner.doc, &track, std::slice::from_ref(&clip_id)) {
-            inner.exec(cmd);
-        }
-    } else {
-        inner.schedule_track(&track, Some(&clip_id));
+    if !source_in_secs.is_finite()
+        || source_in_secs < 0.0
+        || !duration_secs.is_finite()
+        || !timeline_start_secs.is_finite()
+    {
+        return Err("无效剪点".into());
     }
+    let anchors: Vec<_> = group(&inner.doc, &clip_id)?
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    let cmds = anchors
+        .iter()
+        .map(|id| {
+            Box::new(veditor_core::SetClipRange::new(
+                id.clone(),
+                new_start.max(0),
+                new_duration.max(1),
+                delta,
+            )) as Box<dyn Command>
+        })
+        .collect();
+    exec_file_batch(&mut inner, "设置片段区间", cmds, &track, &anchors);
     Ok(())
 }
 
@@ -1051,116 +1166,103 @@ pub(crate) fn trim_clip(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let mut inner = state.inner.lock().unwrap();
-    let Some(clip) = inner.doc.clip(&clip_id).cloned() else {
-        return Err("片段不存在".into());
-    };
-    let Some(asset) = inner.doc.asset(&clip.asset.asset_id).cloned() else {
-        return Err("素材不存在".into());
-    };
-    let tb = inner.doc.timebase;
-    let tps = tb.num as f64 / tb.den.max(1) as f64;
-    let min_ticks = (tps.round() as i64).max(1); // 最短 1 帧
-
-    // 钳制:时长至少 1 帧,source 区间不越素材界
-    let mut dur = new_duration.max(min_ticks);
-    let mut start = new_start.max(0);
-    if edge == "left" {
-        // 头修剪:入点右移量 -> source_in 增加
-        // 左界:source_in ≥ 0(可回移 ticks = 源入点秒数 × tps / speed)
-        let min_start =
-            clip.start - ((clip.asset.source_in * clip.speed.max(1e-3) * tps).floor() as i64);
-        start = start.max(min_start.max(0));
-        let delta_ticks = start - clip.start;
-        // 起点被钳制后时长随之修正(块末端保持不动)
-        dur = (clip.start + clip.duration - start).max(min_ticks);
-        let delta_secs = tb.secs(delta_ticks.max(0)) * clip.speed;
-        let new_source_in = clip.asset.source_in + delta_secs;
-        if new_source_in >= asset.duration_secs {
-            return Err("入点超过素材末尾".into());
-        }
-        // 时长不能超过剩余源内容
-        let max_dur_secs = asset.duration_secs - new_source_in;
-        let max_dur_ticks = (max_dur_secs / clip.speed * tps).floor() as i64;
-        dur = dur.min(max_dur_ticks.max(min_ticks));
-        let cmd = veditor_core::TrimClip::new(clip_id.clone(), start, dur, delta_secs);
+    let cmd = trim_group(&inner.doc, &clip_id, &edge, new_start, new_duration, ripple)?;
+    if let Some(cmd) = cmd {
         inner.exec(Box::new(cmd));
-    } else {
-        // 尾修剪:只改时长;上限 = 剩余源内容
-        let remain_secs = asset.duration_secs - clip.asset.source_in;
-        let max_dur_ticks = (remain_secs / clip.speed * tps).floor() as i64;
-        dur = dur.min(max_dur_ticks.max(min_ticks));
-        start = clip.start;
-        let cmd = veditor_core::TrimClip::new(clip_id.clone(), start, dur, 0.0);
-        inner.exec(Box::new(cmd));
-    }
-
-    let track_id = clip.track_id.clone();
-    // File 轨双块联动:同轨同素材同区间的另一半(视频/音频)同步修剪,
-    // 保持视频/音频始终对齐(用户要求:调首尾同时调两块)
-    {
-        let is_file = inner.doc.track(&track_id).map(|t| t.kind) == Some(TrackKind::File);
-        if is_file {
-            let siblings: Vec<String> = inner
-                .doc
-                .clips
-                .iter()
-                .filter(|c| {
-                    c.id != clip.id
-                        && c.track_id == track_id
-                        && c.asset.asset_id == clip.asset.asset_id
-                        && (c.asset.source_in - clip.asset.source_in).abs() < 1e-6
-                        && (c.asset.source_out - clip.asset.source_out).abs() < 1e-6
-                        && c.lane != clip.lane
-                })
-                .map(|c| c.id.clone())
-                .collect();
-            for sid in siblings {
-                // 与主块完全同步:同起点/同时长/同源入点位移
-                let new_start_s = if edge == "left" { start } else { clip.start };
-                let delta_secs = if edge == "left" {
-                    tb.secs((start - clip.start).max(0)) * clip.speed.max(1e-3)
-                } else {
-                    0.0
-                };
-                inner.exec(Box::new(veditor_core::TrimClip::new(
-                    sid,
-                    new_start_s,
-                    dur,
-                    delta_secs,
-                )));
-            }
-        }
-    }
-    if ripple {
-        // 自动前移:后方片段前移填补空隙(仅尾修剪缩短时)
-        if dur < clip.duration {
-            let gap = clip.duration - dur;
-            let back: Vec<(String, i64)> = inner
-                .doc
-                .clips
-                .iter()
-                .filter(|c| c.track_id == track_id && c.start >= clip.start + clip.duration)
-                .map(|c| (c.id.clone(), c.start))
-                .collect();
-            for (cid, s) in back {
-                inner.exec(Box::new(veditor_core::MoveClip::new(
-                    cid,
-                    (s - gap).max(0),
-                    track_id.clone(),
-                )));
-            }
-        }
-    } else {
-        // 消重叠兜底:File 轨用块级修正(配对对齐+块级联);普通轨 lane 级
-        if inner.doc.track(&track_id).map(|t| t.kind) == Some(TrackKind::File) {
-            for cmd in file_track_fixup_commands(&inner.doc, &track_id, &[]) {
-                inner.exec(cmd);
-            }
-        } else {
-            inner.schedule_track(&track_id, Some(&clip_id));
-        }
     }
     Ok(())
+}
+
+fn trim_group(
+    doc: &Document,
+    id: &str,
+    edge: &str,
+    requested_start: Ticks,
+    requested_len: Ticks,
+    ripple: bool,
+) -> Result<Option<Compound>, String> {
+    let clips = group(doc, id)?;
+    let c = clips[0];
+    let tb = doc.timebase;
+    let fps = tb.fps();
+    let mut edits: Vec<Box<dyn Command>> = vec![];
+    let mut earliest = 0;
+    let mut latest = i64::MAX;
+    for clip in &clips {
+        if !clip.fx.speed.keyframes.is_empty() {
+            return Err("请先关闭曲线变速再修剪".into());
+        }
+        if clip.speed > 0. && clip.text.is_none() {
+            let asset = doc.asset(&clip.asset.asset_id).ok_or("素材已移除")?;
+            let left = (clip.asset.source_in * fps / clip.speed + 1e-6).floor() as i64;
+            let right = ((asset.duration_secs - clip.asset.source_in) * fps / clip.speed + 1e-6)
+                .floor() as i64;
+            earliest = earliest.max(clip.start - left);
+            latest = latest.min(clip.start + right.max(clip.duration));
+        }
+    }
+    let before = doc
+        .clips
+        .iter()
+        .filter(|x| x.track_id == c.track_id && x.end() <= c.start)
+        .map(Clip::end)
+        .max()
+        .unwrap_or(0);
+    let after = doc
+        .clips
+        .iter()
+        .filter(|x| x.track_id == c.track_id && x.start >= c.end())
+        .map(|x| x.start)
+        .min()
+        .unwrap_or(i64::MAX);
+    let (start, len, delta) = match edge {
+        "left" => {
+            if earliest.max(before) >= c.end() {
+                return Err("片段没有可用的修剪范围".into());
+            }
+            let first = requested_start.clamp(earliest.max(before), c.end() - 1);
+            (
+                if ripple && first > c.start {
+                    c.start
+                } else {
+                    first
+                },
+                c.end() - first,
+                first - c.start,
+            )
+        }
+        "right" => {
+            let limit = if ripple { latest } else { latest.min(after) };
+            (c.start, requested_len.clamp(1, (limit - c.start).max(1)), 0)
+        }
+        _ => return Err("无效修剪方向".into()),
+    };
+    if start == c.start && len == c.duration {
+        return Ok(None);
+    }
+    for item in clips {
+        edits.push(Box::new(veditor_core::TrimClip::new(
+            item.id.clone(),
+            start,
+            len,
+            tb.secs(delta) * item.speed,
+        )));
+    }
+    let shift = start + len - c.end();
+    if ripple && shift != 0 {
+        for later in doc
+            .clips
+            .iter()
+            .filter(|x| x.track_id == c.track_id && x.start >= c.end())
+        {
+            edits.push(Box::new(veditor_core::MoveClip::new(
+                later.id.clone(),
+                later.start + shift,
+                later.track_id.clone(),
+            )));
+        }
+    }
+    Ok(Some(Compound::new("修剪片段", edits)))
 }
 
 /// 滚动修剪(Roll):两相邻片段的共享切点整体移动,时间轴总长不变。
@@ -1175,7 +1277,7 @@ pub(crate) fn roll_edit(
     let mut inner = state.inner.lock().unwrap();
     let tb = inner.doc.timebase;
     let tps = tb.num as f64 / tb.den.max(1) as f64;
-    let min_ticks = (tps.round() as i64).max(1);
+    let min_ticks = 1;
     let Some(left) = inner.doc.clip(&left_id).cloned() else {
         return Err("左片段不存在".into());
     };
@@ -1200,26 +1302,31 @@ pub(crate) fn roll_edit(
         0
     };
     let max_left = ((right.asset.source_in) / right.speed.max(1e-3) * tps).floor() as i64;
+    if left.end() != right.start || left.lane != right.lane {
+        return Err("请选择相邻的同类片段".into());
+    }
     let delta = delta.clamp(
-        -(right.duration - min_ticks).min(max_left),
-        max_right.min(left.duration - min_ticks),
+        -(left.duration - min_ticks).min(max_left),
+        max_right.min(right.duration - min_ticks),
     );
     if delta == 0 {
         return Ok(());
     }
-    // 左:尾修剪(时长变化);右:头修剪(起点 + source_in 同步移动)
-    let l_cmd =
-        veditor_core::TrimClip::new(left_id.clone(), left.start, left.duration + delta, 0.0);
-    let r_cmd = veditor_core::TrimClip::new(
-        right_id.clone(),
-        right.start + delta,
-        right.duration - delta,
-        tb.secs(delta) * right.speed,
-    );
-    let cmds: Vec<Box<dyn Command>> = vec![Box::new(l_cmd), Box::new(r_cmd)];
-    inner.exec(Box::new(veditor_core::Compound::new("滚动修剪", cmds)));
-    let track_id = left.track_id.clone();
-    inner.schedule_track(&track_id, Some(&left_id));
+    let mut cmds: Vec<Box<dyn Command>> = vec![];
+    for (clip, offset, len) in [(left, 0, delta), (right, delta, -delta)] {
+        for item in group(&inner.doc, &clip.id)? {
+            if !item.fx.speed.keyframes.is_empty() {
+                return Err("曲线变速片段请先关闭变速".into());
+            }
+            cmds.push(Box::new(veditor_core::TrimClip::new(
+                item.id.clone(),
+                item.start + offset,
+                item.duration + len,
+                tb.secs(offset) * item.speed,
+            )));
+        }
+    }
+    inner.exec(Box::new(Compound::new("滚动修剪", cmds)));
     Ok(())
 }
 
@@ -1300,9 +1407,7 @@ pub(crate) fn set_track_media(
 
 #[tauri::command]
 pub(crate) fn ripple_delete(clip_id: String, state: State<'_, AppState>) -> bool {
-    let mut inner = state.inner.lock().unwrap();
-    inner.exec(Box::new(RippleDelete::new(clip_id)));
-    true
+    remove_clip(clip_id, Some(true), state).is_ok()
 }
 
 #[tauri::command]
@@ -1316,7 +1421,21 @@ pub(crate) fn set_speed(clip_id: String, speed: f64, state: State<'_, AppState>)
     {
         return false;
     }
-    inner.exec(Box::new(SetSpeed::new(clip_id, speed)));
+    if !speed.is_finite() || speed <= 0.0 {
+        return false;
+    }
+    let Ok(pair) = group(&inner.doc, &clip_id) else {
+        return false;
+    };
+    let track = pair[0].track_id.clone();
+    let anchors: Vec<_> = pair.iter().map(|c| c.id.clone()).collect();
+    exec_file_batch(
+        &mut inner,
+        "变速",
+        vec![Box::new(SetSpeed::new(clip_id, speed))],
+        &track,
+        &anchors,
+    );
     true
 }
 
@@ -1337,13 +1456,46 @@ pub(crate) fn set_clip_audio(
 #[tauri::command]
 pub(crate) fn detach_audio(clip_id: String, state: State<'_, AppState>) -> bool {
     let mut inner = state.inner.lock().unwrap();
-    // 文件轨道模型:分离音频 = 同一条 File 轨的 Audio lane(视频块静音)
-    let track = inner
+    let Ok(pair) = group(&inner.doc, &clip_id) else {
+        return false;
+    };
+    let Some(video) = pair
+        .iter()
+        .find(|c| c.lane != Some(veditor_core::Lane::Audio))
+    else {
+        return false;
+    };
+    if !inner
         .doc
-        .clip(&clip_id)
-        .map(|c| c.track_id.clone())
-        .unwrap_or_else(|| String::from("f1"));
-    inner.exec(Box::new(DetachAudio::new(clip_id, track)));
+        .asset(&video.asset.asset_id)
+        .is_some_and(|a| a.has_audio)
+    {
+        return false;
+    }
+    let mut track = fresh_file_track(&inner.doc, &mut inner.doc.tracks.len());
+    track.name = "分离原声".into();
+    let id = track.id.clone();
+    let mut cmds: Vec<Box<dyn Command>> = vec![Box::new(AddTrack { track })];
+    if let Some(audio) = pair
+        .iter()
+        .find(|c| c.lane == Some(veditor_core::Lane::Audio))
+    {
+        cmds.push(Box::new(veditor_core::MoveClip::new(
+            audio.id.clone(),
+            audio.start,
+            id,
+        )));
+    } else if inner
+        .doc
+        .track(&video.track_id)
+        .is_some_and(|t| t.kind != TrackKind::File)
+        && !video.muted
+    {
+        cmds.push(Box::new(DetachAudio::new(clip_id, id)));
+    } else {
+        return false;
+    }
+    inner.exec(Box::new(Compound::new("分离原声", cmds)));
     true
 }
 
@@ -1363,8 +1515,7 @@ pub(crate) fn freeze_frame(
     if bad {
         return false;
     }
-    let tps = inner.doc.timebase.num / inner.doc.timebase.den.max(1);
-    let ticks = (freeze_secs * tps as f64).round() as i64;
+    let ticks = inner.doc.timebase.ticks(freeze_secs);
     inner.exec(Box::new(FreezeFrame::new(clip_id, pos, ticks)));
     true
 }
@@ -1372,7 +1523,7 @@ pub(crate) fn freeze_frame(
 #[cfg(test)]
 mod block_arrange_tests {
     use super::*;
-    use crate::state::{file_track_fixup, FileFixup};
+    use crate::state::file_track_fixup;
 
     fn file_doc() -> Document {
         let mut doc = Document::default();
@@ -1414,6 +1565,99 @@ mod block_arrange_tests {
                 fx: Default::default(),
                 text: None,
             });
+        }
+    }
+
+    #[test]
+    fn single_frame_edit_is_atomic() {
+        let mut d = file_doc();
+        d.assets.push(Asset {
+            id: "x".into(),
+            path: "x".into(),
+            duration_secs: 3.,
+            has_video: true,
+            has_audio: true,
+            width: None,
+            height: None,
+            name: None,
+            fps: None,
+            tags: vec![],
+            size_bytes: 0,
+        });
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            add_dual(&mut d, id, "x", 90 * i as i64);
+        }
+        let mut history = veditor_core::CommandStack::new();
+        let cmd = trim_group(&d, "bv", "left", 179, 1, true).unwrap().unwrap();
+        history.execute(&mut d, Box::new(cmd));
+        for name in ["bv", "ba"] {
+            let c = d.clip(name).unwrap();
+            assert_eq!((c.start, c.duration), (90, 1));
+            assert!((c.asset.source_in - 89. / 30.).abs() < 1e-6);
+        }
+        assert_eq!(d.clip("ca").unwrap().start, 91);
+        assert!(history.undo(&mut d));
+        assert!(d
+            .clips
+            .iter()
+            .all(|c| c.duration == 90 && c.asset.source_in == 0.));
+        assert_eq!(d.clip("ca").unwrap().start, 180);
+        let baseline = d.clone();
+        for ripple in [true, false] {
+            let cmd = deletion(&d, &["bv".into(), "ba".into()], ripple).unwrap();
+            history.execute(&mut d, Box::new(cmd));
+            assert_eq!(d.clips.len(), 4);
+            assert_eq!(d.clip("ca").unwrap().start, if ripple { 90 } else { 180 });
+            assert!(history.undo(&mut d));
+            assert_eq!(d, baseline);
+        }
+        d.tracks[0].locked = true;
+        assert!(deletion(&d, &["av".into()], true).is_err());
+        assert!(trim_group(&d, "av", "right", 0, 1, true).is_err());
+    }
+
+    #[test]
+    fn fractional_trim_restores_source_and_gaps() {
+        for speed in [0., 0.5, 2.] {
+            let mut doc = file_doc();
+            doc.timebase = veditor_core::Timebase {
+                num: 30000,
+                den: 1001,
+            };
+            doc.assets.push(Asset {
+                id: "x".into(),
+                path: "x".into(),
+                duration_secs: 20.,
+                has_video: true,
+                has_audio: true,
+                width: None,
+                height: None,
+                name: None,
+                fps: None,
+                tags: vec![],
+                size_bytes: 0,
+            });
+            add_dual(&mut doc, "v", "x", 30);
+            for c in &mut doc.clips {
+                c.speed = speed;
+                c.duration = 20;
+                c.asset.source_in = doc.timebase.secs(10) * speed;
+                c.asset.source_out = doc.timebase.secs(30) * speed;
+            }
+            add_dual(&mut doc, "b", "x", 70);
+            let before = doc.clone();
+            let mut cmd = trim_group(&doc, "vv", "left", 20, 30, true)
+                .unwrap()
+                .unwrap();
+            cmd.apply(&mut doc);
+            for id in ["vv", "va"] {
+                let c = doc.clip(id).unwrap();
+                assert_eq!((c.start, c.duration), (20, 30));
+                assert!(c.asset.source_in.abs() < 1e-8);
+            }
+            assert_eq!(doc.clip("ba").unwrap().start, 70);
+            cmd.undo(&mut doc);
+            assert_eq!(doc, before);
         }
     }
 
@@ -1494,27 +1738,13 @@ mod block_arrange_tests {
     // ===== file_track_fixup =====
 
     #[test]
-    fn fixup_aligns_desynced_pair() {
+    fn mismatched_audio_is_not_relinked_by_distance() {
         let mut doc = file_doc();
         add_dual(&mut doc, "A", "a1", 0);
-        // 人为错位:音频起点/时长漂移
-        doc.clips.iter_mut().find(|c| c.id == "Aa").unwrap().start = 5;
-        doc.clips
-            .iter_mut()
-            .find(|c| c.id == "Aa")
-            .unwrap()
-            .duration = 80;
-        let fixups = file_track_fixup(&mut doc, "f1", &[]);
-        // 音频对齐视频:start=0, duration=90
-        assert!(fixups
-            .iter()
-            .any(|f| matches!(f, FileFixup::Move { id, start: 0 } if id == "Aa")));
-        assert!(fixups
-            .iter()
-            .any(|f| matches!(f, FileFixup::Trim { id, duration: 90, .. } if id == "Aa")));
-        let a = doc.clip("Aa").unwrap();
-        assert_eq!(a.start, 0);
-        assert_eq!(a.duration, 90);
+        doc.clips.iter_mut().find(|c| c.id == "Aa").unwrap().start = 111;
+        assert!(file_track_fixup(&mut doc, "f1", &[]).is_empty());
+        assert_eq!(doc.clip("Aa").unwrap().start, 111);
+        assert_eq!(group(&doc, "Av").unwrap().len(), 1);
     }
 
     #[test]
@@ -1660,7 +1890,7 @@ mod inspector_target_tests {
             assert_eq!(v.len(), 3, "视频半区切成 3 段: {v:?}");
             assert_eq!(a.len(), 3, "音频半区同步切成 3 段: {a:?}");
             assert_eq!(v, a, "音画配对几何应一致: v={v:?} a={a:?}");
-            // 撤销一次 = 整刀(两半区一起回滚)
+            // 撤销一次 = 整批切点和原声一起回滚
             let mut doc = std::mem::take(&mut inner.doc);
             inner.stack.undo(&mut doc);
             inner.doc = doc;
@@ -1676,14 +1906,14 @@ mod inspector_target_tests {
                 .iter()
                 .filter(|c| c.lane == Some(Lane::Audio))
                 .count();
-            assert_eq!((v2, a2), (2, 2), "撤销一刀后回到 2+2");
+            assert_eq!((v2, a2), (1, 1), "一次撤销还原整批场景切分");
         }
     }
 }
 
 /// 动态 GIF 判定:扩展名 .gif 且能探测到多帧(ffprobe nb_frames > 1)。
 /// 静态 GIF / 其它图片格式返回 false(保持定格语义)。
-fn is_animated_gif(path: &str) -> bool {
+pub(crate) fn is_animated_gif(path: &str) -> bool {
     if !path.to_ascii_lowercase().ends_with(".gif") {
         return false;
     }

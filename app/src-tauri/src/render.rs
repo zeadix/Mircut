@@ -1,9 +1,9 @@
 //! 渲染:预览取帧(代理/实时管道)/引擎切换/示波器(自动拆分自 main.rs)。
 use crate::diag;
+use crate::state::EditorState as State;
 use crate::state::{AppState, RenderMode};
 use serde::Serialize;
 use std::path::PathBuf;
-use tauri::State;
 use veditor_core::{Lane, Ticks, TrackKind};
 use veditor_render::Renderer;
 
@@ -160,8 +160,10 @@ pub(crate) fn set_render_mode(mode: String, state: State<'_, AppState>) -> bool 
 #[tauri::command]
 pub(crate) fn set_comp_size(width: u32, height: u32, state: State<'_, AppState>) -> bool {
     let mut inner = state.inner.lock().unwrap();
-    inner.doc.width = width.clamp(16, 8192);
-    inner.doc.height = height.clamp(16, 8192);
+    inner.exec(Box::new(crate::storyboard::CanvasSize(
+        width.clamp(16, 8192),
+        height.clamp(16, 8192),
+    )));
     true
 }
 
@@ -230,8 +232,7 @@ pub(crate) fn perf_snapshot(state: State<'_, AppState>) -> PerfSnapshot {
     let tmp = std::env::temp_dir();
     let media_dir = tmp.join("veditor-media-cache");
     let is_ready = |id: &str| {
-        media_dir
-            .join(format!("proxy_{id}.mp4"))
+        crate::media::proxy_path(id)
             .metadata()
             .map(|m| m.len() > 0)
             .unwrap_or(false)

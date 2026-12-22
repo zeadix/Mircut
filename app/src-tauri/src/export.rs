@@ -19,7 +19,7 @@ pub(crate) struct ExportRequest {
     /// 视频编码器(libx264/libx265/libsvtav1/libvpx-vp9/硬编…;默认 libx264)。
     #[serde(default)]
     vcodec: Option<String>,
-    /// 容器格式(mp4/mkv/webm/mov/gif/wav/flac/ogg/mp3/m4a;None = 从输出扩展名推断)。
+    /// 输出格式，缺省时从文件扩展名推断。
     #[serde(default)]
     format: Option<String>,
     /// 仅音频导出(跳过视频链;容器用 wav/flac/ogg/mp3/m4a)。
@@ -44,61 +44,11 @@ pub(crate) fn export_video(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     use veditor_export::ExportProgress;
-    let (args, total_secs) = {
-        let inner = state.inner.lock().unwrap();
-        // C9:队列任务带快照时按入队时刻的文档编译,不受排队期间剪辑影响
-        let doc = req
-            .doc_snapshot
-            .clone()
-            .unwrap_or_else(|| inner.doc.clone());
-        let vcodec = req.vcodec.unwrap_or_else(|| "libx264".into());
-        let format = req.format.clone().unwrap_or_else(|| {
-            PathBuf::from(&req.out_path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .unwrap_or_else(|| "mp4".into())
-        });
-        veditor_export::validate_format(&vcodec, &format)?;
-        // 导出前预检:编码器试编不可用直接报错(不渲染到一半才失败)
-        if !req.audio_only {
-            ensure_encoder_usable(&vcodec)?;
-        }
-        // 质量 1-100 -> 编码数值(q50 ≈ crf20;显式 crf 兼容旧调用)
-        let crf = req
-            .crf
-            .unwrap_or_else(|| veditor_export::quality_to_value(req.quality));
-        // 合成分辨率:请求未显式指定(0)时用工程画布尺寸 —— 预览分辨率即导出分辨率
-        let params = veditor_export::ExportParams {
-            out_path: PathBuf::from(&req.out_path),
-            width: if req.width > 0 { req.width } else { doc.width },
-            height: if req.height > 0 {
-                req.height
-            } else {
-                doc.height
-            },
-            fps: req.fps,
-            crf,
-            vcodec,
-            format: Some(format),
-            audio_only: req.audio_only,
-            loudness_normalize: req.loudness_normalize,
-            ..Default::default()
-        };
-        // 进度分母 = 时间轴总长(所有片段中最晚的出点)
-        let total = doc
-            .clips
-            .iter()
-            .map(|c| doc.timebase.secs(c.start + c.duration))
-            .fold(0.0_f64, f64::max);
-        let mut args = veditor_export::compile_ffmpeg_cmd(&doc, &params);
-        // B1:alpha 序列目录丢失 -> 明确错误(而非 ffmpeg 原始 stderr)
-        if args.iter().any(|a| a == "__MATTING_DIR_MISSING__") {
-            return Err("AI 抠像序列已丢失(系统清理或工程来自其他机器):请在检查器对该片段重新执行 AI 人像抠像,或移除抠像后导出".into());
-        }
-        args.retain(|a| a != "__MATTING_DIR_MISSING__");
-        (args, total)
-    };
+    let doc = req
+        .doc_snapshot
+        .clone()
+        .unwrap_or_else(|| state.inner.lock().unwrap().doc.clone());
+    let (args, total_secs) = prepare_export(req, doc)?;
     // 注册取消句柄并后台执行,进度经事件推送
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     state_export_cancel()
@@ -119,6 +69,79 @@ pub(crate) fn export_video(
         .map_err(|e| e.to_string())
 }
 
+/// 命令预览、导出队列和 MCP 共用格式推断和参数校验。
+fn export_params(
+    req: &ExportRequest,
+    doc: &veditor_core::Document,
+) -> Result<veditor_export::ExportParams, String> {
+    let path = std::path::Path::new(&req.out_path);
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let format = req.format.as_deref().unwrap_or(ext);
+    let profile = veditor_export::output_format(format)
+        .ok_or_else(|| format!("不支持的导出格式 · {format}"))?;
+    if !ext.eq_ignore_ascii_case(profile.ext) {
+        return Err(format!("保存文件名应以 .{} 结尾", profile.ext));
+    }
+    if req.audio_only != profile.audio_only() {
+        return Err("导出类型与文件格式不一致".into());
+    }
+    if profile.ext == "mpg" && !matches!(req.fps, 24 | 25 | 30 | 50 | 60) {
+        return Err("MPG 请选择 24、25、30、50 或 60 fps，或改用 MP4".into());
+    }
+    let vcodec = req
+        .vcodec
+        .clone()
+        .unwrap_or_else(|| profile.default_encoder().into());
+    veditor_export::validate_format(&vcodec, format)?;
+    // 质量 1-100 -> 编码数值(q50 ≈ crf20;显式 crf 兼容旧调用)
+    let crf = req
+        .crf
+        .unwrap_or_else(|| veditor_export::quality_to_value(req.quality));
+    // 合成分辨率:请求未显式指定(0)时用工程画布尺寸 —— 预览分辨率即导出分辨率
+    let params = veditor_export::ExportParams {
+        out_path: PathBuf::from(&req.out_path),
+        width: if req.width > 0 { req.width } else { doc.width },
+        height: if req.height > 0 {
+            req.height
+        } else {
+            doc.height
+        },
+        fps: req.fps,
+        crf,
+        vcodec,
+        format: Some(profile.ext.into()),
+        audio_only: req.audio_only,
+        loudness_normalize: req.loudness_normalize,
+        ..Default::default()
+    };
+    Ok(params)
+}
+
+pub(crate) fn prepare_export(
+    req: ExportRequest,
+    doc: veditor_core::Document,
+) -> Result<(Vec<String>, f64), String> {
+    let params = export_params(&req, &doc)?;
+    if !params.audio_only && params.format.as_deref() != Some("gif") {
+        ensure_encoder_usable(&params.vcodec)?;
+    }
+    // 进度分母 = 时间轴总长(所有片段中最晚的出点)
+    let total = doc
+        .clips
+        .iter()
+        .map(|c| doc.timebase.secs(c.start + c.duration))
+        .fold(0.0_f64, f64::max);
+    let mut args = veditor_export::compile_ffmpeg_cmd(&doc, &params);
+    // B1:alpha 序列目录丢失 -> 明确错误(而非 ffmpeg 原始 stderr)
+    if args.iter().any(|a| a == "__MATTING_DIR_MISSING__") {
+        return Err("AI 抠像序列已丢失(系统清理或工程来自其他机器):请在检查器对该片段重新执行 AI 人像抠像,或移除抠像后导出".into());
+    }
+    args.retain(|a| a != "__MATTING_DIR_MISSING__");
+    Ok((args, total))
+}
 #[tauri::command]
 pub(crate) fn cancel_export() -> bool {
     if let Some(c) = state_export_cancel().lock().unwrap().as_ref() {
@@ -129,10 +152,13 @@ pub(crate) fn cancel_export() -> bool {
 
 #[tauri::command]
 pub(crate) fn open_browser(url: String) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("仅支持网页链接".into());
+    }
     let (cmd, arg) = if cfg!(target_os = "macos") {
         ("open", url.clone())
     } else if cfg!(target_os = "windows") {
-        ("cmd", format!("/C start {url}"))
+        ("explorer.exe", url.clone())
     } else {
         ("xdg-open", url.clone())
     };
@@ -174,6 +200,7 @@ pub(crate) struct DetectedEncoders {
     hardware: Vec<String>,
     /// ffmpeg 清单里有、但试编一帧失败(编译存在 ≠ 硬件/驱动可用)。
     unavailable: Vec<String>,
+    unavailable_formats: Vec<String>,
 }
 
 /// 候选编码器全集(软编 + 硬编)。
@@ -183,6 +210,9 @@ const ENCODER_CANDIDATES: &[&str] = &[
     "libsvtav1",
     "libaom-av1",
     "libvpx-vp9",
+    "mpeg4",
+    "mpeg2video",
+    "wmv2",
     "h264_nvenc",
     "hevc_nvenc",
     "av1_nvenc",
@@ -230,7 +260,7 @@ pub(crate) fn probe_args(vcodec: &str, vaapi_node: Option<&str>) -> Option<Vec<S
         "-f".into(),
         "lavfi".into(),
         "-i".into(),
-        "testsrc2=d=0.2:s=320x240:r=10".into(),
+        "testsrc2=d=0.1:s=320x240:r=30".into(),
     ];
     let is_vaapi = vcodec.ends_with("vaapi");
     if is_vaapi {
@@ -252,6 +282,8 @@ pub(crate) fn probe_args(vcodec: &str, vaapi_node: Option<&str>) -> Option<Vec<S
         for k in ["-qp_i", "-qp_p", "-qp_b"] {
             args.extend([k.into(), "20".into()]);
         }
+    } else if matches!(vcodec, "mpeg4" | "mpeg2video" | "wmv2") {
+        args.extend(["-c:v".into(), vcodec.into(), "-q:v".into(), "8".into()]);
     } else if vcodec.contains("aom") {
         args.extend([
             "-c:v".into(),
@@ -320,7 +352,7 @@ pub(crate) fn ensure_encoder_usable(vcodec: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "编码器 {vcodec} 在本机不可用(试编失败)。请改用其他编码器:软件编码 libx264 始终可用,免版税推荐 AV1/VP9"
+            "本机无法使用编码器 {vcodec}，请切换输出格式或选择其他可用编码器"
         ))
     }
 }
@@ -351,9 +383,32 @@ pub(crate) fn detect_encoders() -> DetectedEncoders {
             software: vec!["libx264".into()],
             hardware: vec![],
             unavailable: vec![],
+            unavailable_formats: vec![],
         };
     };
-    // 每个候选一个线程并行试编(串行 15 个 × ~1s 会拖慢面板打开)
+    let muxers = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-muxers"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| line.split_whitespace().nth(1))
+                .flat_map(|name| name.split(','))
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+        });
+    let unavailable_formats = veditor_export::FORMATS
+        .iter()
+        .filter(|f| {
+            (!f.audio.is_empty() && !listed.contains(f.audio))
+                || (f.ext == "gif" && !listed.contains("gif"))
+                || muxers.as_ref().is_some_and(|m| !m.contains(f.muxer))
+        })
+        .map(|f| f.ext.to_string())
+        .collect();
+    // 并行试编候选编码器。
     let handles: Vec<_> = ENCODER_CANDIDATES
         .iter()
         .map(|id| {
@@ -379,6 +434,7 @@ pub(crate) fn detect_encoders() -> DetectedEncoders {
         id.ends_with("nvenc") || id.ends_with("qsv") || id.ends_with("vaapi") || id.ends_with("amf")
     };
     DetectedEncoders {
+        unavailable_formats,
         software: usable
             .iter()
             .map(|(id, _)| id.clone())
@@ -404,31 +460,13 @@ pub(crate) fn state_export_cancel(
 #[tauri::command]
 pub(crate) fn preview_export_cmd(req: ExportRequest, state: State<'_, AppState>) -> String {
     let inner = state.inner.lock().unwrap();
-    let vcodec = req.vcodec.clone().unwrap_or_else(|| "libx264".into());
-    let format = req.format.clone().unwrap_or_else(|| {
-        PathBuf::from(&req.out_path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_else(|| "mp4".into())
-    });
-    let params = veditor_export::ExportParams {
-        out_path: PathBuf::from(&req.out_path),
-        width: req.width,
-        height: req.height,
-        fps: req.fps,
-        // 预览与实际导出同源:此前丢弃 vcodec 导致预览命令失真(bug 修复)
-        crf: req
-            .crf
-            .unwrap_or_else(|| veditor_export::quality_to_value(req.quality)),
-        vcodec,
-        format: Some(format),
-        audio_only: req.audio_only,
-        loudness_normalize: req.loudness_normalize,
-        ..Default::default()
-    };
-    let args = veditor_export::compile_ffmpeg_cmd(&inner.doc, &params);
-    format!("ffmpeg {}", args.join(" "))
+    match export_params(&req, &inner.doc) {
+        Ok(params) => format!(
+            "ffmpeg {}",
+            veditor_export::compile_ffmpeg_cmd(&inner.doc, &params).join(" ")
+        ),
+        Err(message) => message,
+    }
 }
 
 #[cfg(test)]

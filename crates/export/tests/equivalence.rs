@@ -502,6 +502,8 @@ fn stress_doc() -> (Document, Vec<JSpanV>, Vec<JSpanA>) {
         }),
         ..Default::default()
     };
+    // 4–12 秒线性加速 1× → 2×，8 秒时间轴消耗 12 秒源素材。
+    // 12–20 秒为恒速片段。只在写入时间轴和关键帧时把秒换算为 tick。
     let mut v1a_fx = pip.clone();
     v1a_fx.enter = Some(ClipAnim {
         kind: ClipAnimKind::Fade,
@@ -515,7 +517,7 @@ fn stress_doc() -> (Document, Vec<JSpanV>, Vec<JSpanA>) {
                 interp: Interpolation::Linear,
             },
             Keyframe {
-                t: 240,
+                t: ticks(8.0),
                 value: 2.0,
                 interp: Interpolation::Linear,
             },
@@ -525,11 +527,11 @@ fn stress_doc() -> (Document, Vec<JSpanV>, Vec<JSpanA>) {
         id: "v1a".into(),
         track_id: "v1".into(),
         start: ticks(4.0),
-        duration: ticks(240.0),
+        duration: ticks(8.0),
         asset: AssetRef {
             asset_id: "ahue".into(),
             source_in: 0.0,
-            source_out: 360.0,
+            source_out: 12.0,
         },
         speed: 1.0,
         volume: 1.0,
@@ -546,8 +548,8 @@ fn stress_doc() -> (Document, Vec<JSpanV>, Vec<JSpanA>) {
     doc.clips.push(Clip {
         id: "v1b".into(),
         track_id: "v1".into(),
-        start: ticks(360.0),
-        duration: ticks(240.0),
+        start: ticks(12.0),
+        duration: ticks(8.0),
         asset: AssetRef {
             asset_id: "ahue".into(),
             source_in: 15.0,
@@ -676,6 +678,11 @@ struct JSpanA {
 fn export_stress_matches_sources() {
     let (doc, vspans, aspans) = stress_doc();
     let total = SECS;
+    assert_eq!(
+        doc.clips.iter().map(|c| c.start + c.duration).max(),
+        Some(ticks(total)),
+        "压测工程的实际时间轴长度与采样范围不一致"
+    );
     let out_dir = std::env::temp_dir().join("veditor-eq-out");
     std::fs::create_dir_all(&out_dir).unwrap();
     let out = out_dir.join("stress.mp4").to_string_lossy().into_owned();
@@ -732,6 +739,40 @@ fn export_stress_matches_sources() {
     );
     println!();
     assert!(r.is_ok(), "导出失败: {:?}", r.err());
+
+    // 只抽取剪点附近的帧会遗漏末尾多出的画面，分别检查两条流的时长。
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let streams = String::from_utf8(probe.stdout).unwrap();
+    for kind in ["video", "audio"] {
+        let duration = streams
+            .lines()
+            .filter_map(|line| line.split_once(','))
+            .find(|(name, _)| *name == kind)
+            .unwrap_or_else(|| panic!("缺少 {kind}: {streams}"))
+            .1
+            .parse::<f64>()
+            .unwrap();
+        assert!(
+            (duration - total).abs() < 1.0 / TPS as f64,
+            "{kind} 时长为 {duration}s，预期 {total}s"
+        );
+    }
 
     let (w, h) = (params.width as usize, params.height as usize);
     let mut failures: Vec<String> = Vec::new();

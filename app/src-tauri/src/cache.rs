@@ -39,6 +39,9 @@ fn collect(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64, i64)> {
         return out;
     };
     for e in rd.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+            continue;
+        }
         let p = e.path();
         if p.is_dir() {
             out.extend(collect(&p));
@@ -81,6 +84,9 @@ fn remove_empty_subdirs(dir: &std::path::Path) {
         return;
     };
     for e in rd.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+            continue;
+        }
         let p = e.path();
         if p.is_dir() {
             remove_empty_subdirs(&p);

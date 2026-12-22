@@ -6,6 +6,23 @@ import { test, expect } from "@playwright/test";
  * 2. 拖拽音频区域可整体移动文件块(视频+音频兄弟块同步 move_clips)
  */
 
+// 用当前主题的颜色对照实际画布像素，允许 2D Canvas 抗锯齿造成的少量混色。
+function countInk(page: import("@playwright/test").Page, token: string, area: [number,number,number,number]) {
+  return page.evaluate(({token,area}) => {
+    const canvas = document.querySelector('[data-veditor-drop="timeline"] canvas') as HTMLCanvasElement;
+    const sample = document.createElement("canvas").getContext("2d")!;
+    sample.fillStyle = getComputedStyle(document.documentElement).getPropertyValue(token).trim();
+    sample.fillRect(0,0,1,1);
+    const [r,g,b] = sample.getImageData(0,0,1,1).data;
+    const {data} = canvas.getContext("2d")!.getImageData(...area);
+    let count = 0;
+    for (let i=0; i<data.length; i+=4) {
+      if (Math.max(Math.abs(data[i]-r), Math.abs(data[i+1]-g), Math.abs(data[i+2]-b)) < 24) count++;
+    }
+    return count;
+  }, {token,area});
+}
+
 test("文件轨:音频包络编辑 + 音频区拖拽整体移动", async ({ page }) => {
   // 注入:包装 invoke 记录调用;mock 文档就绪后补一个音频块(与视频块同位)
   await page.addInitScript(() => {
@@ -55,39 +72,12 @@ test("文件轨:音频包络编辑 + 音频区拖拽整体移动", async ({ page
   // 音频块 x: start=0 dur=90ticks @0.5px/tick = 45px;主体中部 x=22(避开 ±10px 边缘区)
   const midX = box!.x + 22;
 
-  // 音量线位置附近的近白色像素(包络线 v=1 → y≈96)
-  const whiteLinePixels = () =>
-    page.evaluate(() => {
-      const canvas = document.querySelector('[data-veditor-drop="timeline"] canvas') as HTMLCanvasElement;
-      const ctx = canvas.getContext("2d")!;
-      const img = ctx.getImageData(12, 50, 24, 8);
-      let n = 0;
-      for (let i = 0; i < img.data.length; i += 4) {
-        const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
-        // 包络线琥珀(clipEnv)叠浅绿底,1.5px 抗锯齿混色后 ≈ (130,150,90):
-        // 判据 = 明显偏红(红通道远高于波形青绿),且蓝通道低
-        if (r > 100 && b < 160 && r > b + 20) n++;
-      }
-      return n;
-    });
-
-  // ===== 0. 普通模式:波形可见(深蓝),包络线不显示 =====
-  // 纯音频块波形铺满内容行 [20,120):探测行拓宽
-  const wavePixels = await page.evaluate(() => {
-    const canvas = document.querySelector('[data-veditor-drop="timeline"] canvas') as HTMLCanvasElement;
-    const ctx = canvas.getContext("2d")!;
-    const img = ctx.getImageData(6, 26, 40, 92);
-    let n = 0;
-    for (let i = 0; i < img.data.length; i += 4) {
-      const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
-      if (g > 150 && g > r + 30 && g >= b) n++; // 波形青绿主导(--clip-wave 57,201,154)
-    }
-    return n;
-  });
+  const envelopePixels = () => countInk(page, "--clip-env", [12, 50, 24, 8]);
+  const wavePixels = await countInk(page, "--clip-wave", [6, 32, 36, 54]);
   expect(wavePixels, "普通模式音频区应显示波形").toBeGreaterThan(10);
   // 曲线常显(新行为):非编辑模式也显示包络线,但不可编辑 ——
   // 拖拽节点应被忽略(不提交 set_keyframe)
-  expect(await whiteLinePixels(), "曲线常显").toBeGreaterThan(5);
+  expect(await envelopePixels(), "曲线常显").toBeGreaterThan(5);
   await page.mouse.click(midX, box!.y + 78); // 先选中音频块
   await page.waitForTimeout(200);
   // 确保未进入编辑模式(退出按钮不存在)
@@ -111,7 +101,7 @@ test("文件轨:音频包络编辑 + 音频区拖拽整体移动", async ({ page
   await expect(rightAside.getByText("音量曲线编辑中")).toBeVisible({ timeout: 5000 });
   await page.waitForTimeout(200);
   // 编辑模式下包络线节点可编辑
-  expect(await whiteLinePixels(), "编辑模式应显示音量节点曲线").toBeGreaterThan(5);
+  expect(await envelopePixels(), "编辑模式应显示音量节点曲线").toBeGreaterThan(5);
   const envY = box!.y + 53;
   await page.mouse.move(midX, envY);
   await page.mouse.down();
@@ -296,7 +286,7 @@ test("编辑模式:拖拽既有音量节点 → 提交同时间新值", async ({
   expect(val).toBeLessThan(0.8); // 向下拖 → 音量降低
 });
 
-test("回归:点击音频行即选中整个文件块(黄色手柄)", async ({ page }) => {
+test("回归:点击音频行即选中整个文件块(主题色手柄)", async ({ page }) => {
   await page.addInitScript(() => {
     const timer = setInterval(() => {
       const w = window as unknown as {
@@ -324,27 +314,14 @@ test("回归:点击音频行即选中整个文件块(黄色手柄)", async ({ pa
   const box = await canvas.boundingBox();
   expect(box).toBeTruthy();
 
-  const yellowPixels = () =>
-    page.evaluate(() => {
-      const canvas = document.querySelector('[data-veditor-drop="timeline"] canvas') as HTMLCanvasElement;
-      const ctx = canvas.getContext("2d")!;
-      // 选中手柄:块左缘 x[0..6],y≈timeTop+totalH/2±6 = [54..66]
-      const img = ctx.getImageData(0, 53, 8, 14);
-      let n = 0;
-      for (let i = 0; i < img.data.length; i += 4) {
-        const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
-        if (r > 230 && g > 180 && b < 150) n++;
-      }
-      return n;
-    });
-
-  const before = await yellowPixels();
+  const handlePixels = () => countInk(page, "--accent", [0, 53, 8, 14]);
+  const before = await handlePixels();
   // 点击音频行中部(x=22 在块主体,y=110 在音频行)
   await page.mouse.click(box!.x + 22, box!.y + 78);
   await page.waitForTimeout(300);
-  const after = await yellowPixels();
+  const after = await handlePixels();
 
-  expect(after, "点击音频行后应出现选中黄色手柄").toBeGreaterThan(before);
+  expect(after, "点击音频行后应出现选中主题色手柄").toBeGreaterThan(before);
   expect(after).toBeGreaterThan(10);
 });
 
@@ -418,9 +395,13 @@ test("回归:左缘向左拖=向左修剪(非移动);右缘同理", async ({ pag
     const calls = (window as unknown as { __calls?: { cmd: string; args: Record<string, unknown> }[] }).__calls ?? [];
     return calls.filter((c) => c.cmd === "trim_clip").slice(-2).map((c) => c.args);
   });
-  expect(trimsL.length, "左缘左拖应提交 trim_clip(主块+兄弟块)").toBe(2);
-  const idsL = trimsL.map((t) => t.clipId).sort();
-  expect(idsL).toEqual(["Ba", "Bv"]);
+  expect(trimsL, "一次拖边只提交一个修剪命令").toHaveLength(1);
+  const linkedL=await page.evaluate((id)=>{
+    const doc=window.__veditorMock.doc;
+    const ref=doc.clips.find(c=>c.id===id)!;
+    return doc.clips.filter(c=>c.track_id===ref.track_id&&c.asset.asset_id===ref.asset.asset_id&&c.start===ref.start&&c.duration===ref.duration).length;
+  },String(trimsL[0].clipId));
+  expect(linkedL).toBe(2);
   for (const t of trimsL) {
     expect(t.edge).toBe("left");
     // 源边界钳制:start ≥ 90 - 1s×30tps = 60
@@ -447,7 +428,13 @@ test("回归:左缘向左拖=向左修剪(非移动);右缘同理", async ({ pag
     const calls = (window as unknown as { __calls?: { cmd: string; args: Record<string, unknown> }[] }).__calls ?? [];
     return calls.filter((c) => c.cmd === "trim_clip").map((c) => c.args);
   });
-  expect(trimsE.length, "正中边缘向左拖=修剪").toBeGreaterThanOrEqual(2);
+  expect(trimsE, "一次拖边只提交一个修剪命令").toHaveLength(1);
+  const linkedE=await page.evaluate((id)=>{
+    const doc=window.__veditorMock.doc;
+    const ref=doc.clips.find(c=>c.id===id)!;
+    return doc.clips.filter(c=>c.track_id===ref.track_id&&c.asset.asset_id===ref.asset.asset_id&&c.start===ref.start&&c.duration===ref.duration).length;
+  },String(trimsE[0].clipId));
+  expect(linkedE).toBe(2);
   for (const t of trimsE) {
     expect(t.edge).toBe("left");
     expect(t.newStart as number).toBeLessThan(90);
@@ -471,14 +458,21 @@ test("回归:左缘向左拖=向左修剪(非移动);右缘同理", async ({ pag
     const calls = (window as unknown as { __calls?: { cmd: string; args: Record<string, unknown> }[] }).__calls ?? [];
     return calls.filter((c) => c.cmd === "trim_clip").map((c) => c.args);
   });
-  expect(trimsO.length, "块外贴边向左拖=修剪(不落空)").toBe(2);
-  // 贴缝左侧属于前一块(A)的右缘修剪 —— 命中即不落空(主块+兄弟块联动)
-  const idsO = trimsO.map((t) => t.clipId).sort();
-  expect(idsO).toEqual(["c1", "cAudio"]);
+  expect(trimsO, "一次拖边只提交一个修剪命令").toHaveLength(1);
+  const linkedO=await page.evaluate((id)=>{
+    const doc=window.__veditorMock.doc;
+    const ref=doc.clips.find(c=>c.id===id)!;
+    return doc.clips.filter(c=>c.track_id===ref.track_id&&c.asset.asset_id===ref.asset.asset_id&&c.start===ref.start&&c.duration===ref.duration).length;
+  },String(trimsO[0].clipId));
+  expect(linkedO).toBe(2);
   for (const t of trimsO) {
     expect(t.edge).toBe("right");
   }
 
+  // 上一项启用了自动前移，先恢复原剪点再测试 B 的右缘。
+  await page.keyboard.press("Control+z");
+  await expect.poll(()=>page.evaluate(()=>window.__veditorMock.doc.clips.find(c=>c.id==="Bv")?.start)).toBe(90);
+  await page.waitForTimeout(200);
   // 右缘:B 块右缘 = 180ticks = 90px,抓 x=87(块内近右缘)向右拖 30px
   await page.evaluate(() => {
     (window as unknown as { __calls?: unknown[] }).__calls!.length = 0;
@@ -497,9 +491,13 @@ test("回归:左缘向左拖=向左修剪(非移动);右缘同理", async ({ pag
     const calls = (window as unknown as { __calls?: { cmd: string; args: Record<string, unknown> }[] }).__calls ?? [];
     return calls.filter((c) => c.cmd === "trim_clip").slice(-2).map((c) => c.args);
   });
-  expect(trimsR.length).toBe(2);
-  const idsR = trimsR.map((t) => t.clipId).sort();
-  expect(idsR).toEqual(["Ba", "Bv"]);
+  expect(trimsR, "一次拖边只提交一个修剪命令").toHaveLength(1);
+  const linkedR=await page.evaluate((id)=>{
+    const doc=window.__veditorMock.doc;
+    const ref=doc.clips.find(c=>c.id===id)!;
+    return doc.clips.filter(c=>c.track_id===ref.track_id&&c.asset.asset_id===ref.asset.asset_id&&c.start===ref.start&&c.duration===ref.duration).length;
+  },String(trimsR[0].clipId));
+  expect(linkedR).toBe(2);
   for (const t of trimsR) {
     expect(t.edge).toBe("right");
   }

@@ -57,20 +57,23 @@ test("自动跟随:取消勾选后播放头滚出视野即消失(不拉回)", as
   await page.locator(".asset-card").first().dblclick();
 
   // 关闭自动跟随
+  await page.getByRole("button", { name: "时间轴更多选项" }).click();
   const cb0 = page.locator("label[title*='自动跟随时间帧'] input");
   await cb0.uncheck();
+  await page.keyboard.press("Escape");
 
-  const canvas = page.locator('[data-veditor-drop="timeline"] canvas').first();
-  const cb = (await canvas.boundingBox())!;
+  const cb = (await page.locator(".timeline-wrap").boundingBox())!;
   // seek 到远端(时间码输入)→ 播放头应滚出视野右侧(不跟随)
   const tc = page.locator("input[title^='时间码']");
-  await tc.fill("35");
+  // 使用实际可见宽度计算屏外时间，默认比例为 15 像素/秒。
+  await tc.fill(String(Math.ceil(cb.width / 15) + 2));
   await tc.press("Enter");
   await page.waitForTimeout(500);
 
   const head = page.locator("[data-veditor-playhead]");
   const hb = (await head.boundingBox())!;
-  // 播放头在 35s(视口 40s 中靠右):x 相对视口应 > 80%
+  // 关闭跟随后，播放头应越过可见范围，视口停在起点。
   const rel = (hb.x - cb.x) / cb.width;
-  expect(rel, "播放头应接近视口右缘(未居中)").toBeGreaterThan(0.8);
+  expect(rel, "播放头应在视口右侧").toBeGreaterThan(1);
+  expect(await page.locator(".timeline-wrap").evaluate(el => el.scrollLeft)).toBe(0);
 });

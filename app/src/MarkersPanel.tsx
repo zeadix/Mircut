@@ -20,10 +20,8 @@ export default function MarkersPanel({
   const MARKER_COLORS = ["#4ec9ff", "#ffd75e", "#7ed957", "#ff8f8f", "#c39bff"];
 
   return (
-    <div style={{ height: "100%", overflowY: "auto", padding: 8, boxSizing: "border-box" }}>
-      <div style={{ fontSize: 10, color: "var(--text-dim)", marginBottom: 6 }}>
-        M 键在播放头打点/取消;点色块改颜色;名称可直接编辑(回车保存)
-      </div>
+    <div className="tool-page markers-page">
+      <p className="tool-note">按 M 添加或取消标记。点击色块改色，编辑名称后按回车保存。</p>
       {(markers ?? []).length === 0 && (
         <div style={{ color: "var(--text-dim)", fontSize: 11 }}>暂无标记</div>
       )}
@@ -32,7 +30,7 @@ export default function MarkersPanel({
           .slice()
           .sort((a, b) => a.t - b.t)
           .map((m) => (
-            <div key={m.t} style={{ display: "flex", gap: 4, alignItems: "center" }}>
+            <div key={m.t} className="marker-item">
               <span style={{ color: "var(--link)", width: 52, flexShrink: 0, fontSize: 11, fontVariantNumeric: "tabular-nums" }}>
                 {(m.t / tps).toFixed(2)}s
               </span>

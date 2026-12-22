@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 /// 触发 React "Rendered more hooks" 致命错误(点击片段即整树崩溃,线上追踪了多轮)。
 /// 此测试静态断言:组件内所有 hooks 必须出现在第一个组件级 return 之前。
 describe("React hooks 规则(静态防护)", () => {
-  const components = ["Inspector.tsx", "Preview.tsx", "App.tsx", "Timeline.tsx", "Scopes.tsx", "SubtitlePanel.tsx", "TextPanel.tsx"];
+  const components = ["Inspector.tsx", "Preview.tsx", "PlaybackVideo.tsx", "App.tsx", "Timeline.tsx", "Scopes.tsx", "SubtitlePanel.tsx", "TextPanel.tsx"];
 
   it.each(components)("%s: hooks 不出现在组件早退 return 之后", (file) => {
     const src = readFileSync(resolve(__dirname, file), "utf-8");

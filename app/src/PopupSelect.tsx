@@ -1,4 +1,4 @@
-import { useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import PopupPortal from "./PopupPortal";
 
 /**
@@ -47,6 +47,8 @@ export default function PopupSelect({
   testId,
 }: Props) {
   const [open, setOpen] = useState(false);
+  const [cursor, setCursor] = useState<string>();
+  const listId = useId();
   const [inner, setInner] = useState(defaultValue ?? "");
   const rootRef = useRef<HTMLSpanElement>(null);
   const val = value !== undefined ? value : inner;
@@ -58,6 +60,13 @@ export default function PopupSelect({
   };
 
   const cur = options.find((o) => o.value === val);
+  const active = options.find(o => o.value === cursor && !o.disabled) ?? cur;
+  const optionId = (v: string) => listId + "-" + options.findIndex(o => o.value === v);
+  function highlight(id: string) {
+    setCursor(id);
+    setOpen(true);
+    requestAnimationFrame(() => document.getElementById(optionId(id))?.scrollIntoView({block: "nearest"}));
+  }
 
   return (
     <span ref={rootRef} style={{ position: "relative", display: "inline-flex", flexShrink: 0, ...wrapStyle }}>
@@ -69,7 +78,29 @@ export default function PopupSelect({
         title={title}
         data-select={testId}
         data-value={val}
-        onClick={() => setOpen((v) => !v)}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-controls={open ? listId : undefined}
+        aria-activedescendant={open && active ? optionId(active.value) : undefined}
+        onClick={() => open ? setOpen(false) : highlight(val)}
+        onKeyDown={(e) => {
+          if (open && e.key === "Tab") setOpen(false);
+          if (open && (e.key === "Enter" || e.key === " ")) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (active && !active.disabled) pick(active.value);
+            return;
+          }
+          if (!["ArrowUp","ArrowDown","Home","End"].includes(e.key)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const enabled = options.filter(o => !o.disabled);
+          if (!enabled.length) return;
+          const i = enabled.findIndex(o => o.value === (open ? active : cur)?.value);
+          const next = e.key === "Home" ? 0 : e.key === "End" ? enabled.length - 1 :
+            Math.max(0, Math.min(enabled.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)));
+          highlight(enabled[next].value);
+        }}
       >
         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
           {cur ? cur.label : val || "—"}
@@ -77,7 +108,7 @@ export default function PopupSelect({
         <span style={{ color: "var(--text-dim)", flexShrink: 0 }}>▾</span>
       </button>
       <PopupPortal open={open && !disabled} onClose={() => setOpen(false)} anchorRef={rootRef} minWidth={120}>
-        <div data-select-popup={testId ?? ""} style={{ maxHeight: 280, overflowY: "auto" }}>
+        <div id={listId} role="listbox" aria-label={title} data-select-popup={testId ?? ""} style={{ maxHeight: 280, overflowY: "auto" }}>
           {(() => {
             const out: ReactNode[] = [];
             let prevGroup: string | undefined;
@@ -99,6 +130,11 @@ export default function PopupSelect({
               out.push(
                 <div
                   key={o.value}
+                  id={listId + "-" + i}
+                  role="option"
+                  aria-selected={selected}
+                  aria-disabled={o.disabled}
+                  data-cursor={active === o ? "true" : undefined}
                   data-value={o.value}
                   {...(o.disabled ? { "data-disabled": "1" } : {})}
                   title={o.disabled ? "当前容器格式下不可用" : undefined}

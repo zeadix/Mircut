@@ -5,7 +5,7 @@ import { test, expect } from "@playwright/test";
  * 16x 倍速、播放/暂停/停止图标按钮。mock IPC 下走真实 UI。
  */
 
-/// 素材上轨(双击第一张卡片追加到播放头)并等预览出现层。
+/// 素材上轨(双击第一张卡片追加到末尾)并等预览出现层。
 async function addAssetToTimeline(page: import("@playwright/test").Page) {
   await page.goto("/");
   await expect(page.locator(".asset-card").first()).toBeVisible();
@@ -16,6 +16,7 @@ async function addAssetToTimeline(page: import("@playwright/test").Page) {
 test("合成分辨率:预设下拉选择立即生效,画布比例随设置变化", async ({ page }) => {
   await addAssetToTimeline(page);
 
+  await page.getByTitle("画布与播放设置").click();
   const menuBtn = page.locator("button[title*='合成画布分辨率']");
   const frameRatio = () =>
     page.evaluate(() => {
@@ -40,6 +41,7 @@ test("合成分辨率:预设下拉选择立即生效,画布比例随设置变化
 test("分辨率自定义:新建/编辑/删除,悬停出现操作按钮", async ({ page }) => {
   await addAssetToTimeline(page);
 
+  await page.getByTitle("画布与播放设置").click();
   const menuBtn = page.locator("button[title*='合成画布分辨率']");
   await menuBtn.click();
 
@@ -86,22 +88,16 @@ test("分辨率自定义:新建/编辑/删除,悬停出现操作按钮", async (
 test("双击视频层:原始分辨率 ↔ 铺满画布 切换", async ({ page }) => {
   await addAssetToTimeline(page);
 
-  // mock 素材 320x240 @ 1920x1080:默认原始分辨率 w=16.67%(样式为百分比)
-  // (定位初始素材层 c1;双击素材卡生成的 v2 与其重叠)
-  const layer = page.locator('[data-veditor-layer="c1"]');
-  const layerW = () =>
-    layer.evaluate((el) => parseFloat((el as HTMLElement).style.width));
+  // 双击素材会把播放头移到新追加的主轨片段，默认等比适配画布。
+  const layer = page.locator('[data-veditor-layer]:not([data-veditor-layer="c1"])').first();
+  const layerW = () => layer.evaluate(el => parseFloat((el as HTMLElement).style.width));
+  await expect.poll(layerW).toBeCloseTo(75, 2);
+  const fb = (await page.locator("[data-veditor-comp-frame]").boundingBox())!;
+  const toggle = () => page.mouse.dblclick(fb.x + fb.width / 2, fb.y + fb.height / 2);
+  await toggle();
   await expect.poll(layerW).toBeCloseTo(100 * (320 / 1920), 2);
-
-  // 双击画布中央 → 铺满(contain):w=75%
-  const frame = page.locator("[data-veditor-comp-frame]");
-  const fb = await frame.boundingBox();
-  await page.mouse.dblclick(fb!.x + fb!.width / 2, fb!.y + fb!.height / 2);
-  await expect.poll(layerW, { timeout: 10000 }).toBeCloseTo(75, 2);
-
-  // 再次双击 → 回到原始分辨率
-  await page.mouse.dblclick(fb!.x + fb!.width / 2, fb!.y + fb!.height / 2);
-  await expect.poll(layerW, { timeout: 10000 }).toBeCloseTo(100 * (320 / 1920), 2);
+  await toggle();
+  await expect.poll(layerW).toBeCloseTo(75, 2);
 });
 
 test("预览画布:滚轮缩放,超出可视区出滚动条,双击空白复位", async ({ page }) => {
@@ -299,6 +295,7 @@ test("时间轴播放头:单一元素横跨刻度尺与轨道,播放时同步移
   await page.waitForTimeout(300);
   const x2 = await readX();
   expect(x2).not.toBe(x1);
+  await page.getByTitle("画布与播放设置").click();
   await page.locator("button[title^='停止']").click();
 });
 
@@ -416,47 +413,33 @@ test("Inspector 动画:入场/出场预设写入 fx 并作用于预览", async (
   const tc = page.locator("input[title^='时间码']");
   await tc.fill("2.9");
   await tc.press("Enter");
-  // seek 后预览异步重渲染;并行负载下刷新可能竞态(层样式停在无出场位移),
-  // 微动播放头强制重渲后重试
-  const readTf = () => layer.evaluate((el) => (el as HTMLElement).style.transform);
-  let exitApplied = false;
-  for (let attempt = 0; attempt < 3 && !exitApplied; attempt++) {
-    if (attempt > 0) {
-      await tc.fill("2.89");
-      await tc.press("Enter");
-      await tc.fill("2.9");
-      await tc.press("Enter");
-    }
-    try {
-      await expect.poll(readTf, { timeout: 6000 }).toContain("translateX(-");
-      exitApplied = true;
-    } catch {
-      /* 重试 */
-    }
-  }
-  expect(exitApplied, `出场位移未生效: ${await readTf()}`).toBe(true);
+  // 等待超过键入防抖窗口。入场时长失焦后不应再次写回旧 fx，抹掉出场。
+  await page.waitForTimeout(350);
+  await expect.poll(fxCheck).toEqual({
+    enter: {kind: "Fade", dur_secs: 1},
+    exit: {kind: "SlideLeft", dur_secs: 0.5},
+  });
+  await expect.poll(() => layer.evaluate(el => (el as HTMLElement).style.transform))
+    .toContain("translateX(-");
 });
 
 test("播放/暂停/停止:图标按钮随播放状态切换", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator(".asset-card").first()).toBeVisible();
 
-  // 播放控制组移入预览工具条,三键常显、按状态置灰(预览工具条居中)
-  const group = page.locator("div:has(> button[title^='暂停'])");
   const playBtn = page.locator("button[title='播放(空格)']");
   const stopBtn = page.locator("button[title^='停止']");
   const pauseBtn = page.locator("button[title^='暂停']");
-  for (const b of [playBtn, stopBtn, pauseBtn]) {
-    await expect(b).toBeVisible();
-  }
-  // 未播放:播放可用,暂停/停止置灰
-  await expect(playBtn).toBeEnabled();
-  await expect(pauseBtn).toBeDisabled();
+  await expect(playBtn).toBeVisible();
+  await expect(pauseBtn).toBeHidden();
+  await expect(stopBtn).toBeHidden();
+  await page.getByTitle("画布与播放设置").click();
+  await expect(stopBtn).toBeVisible();
   await expect(stopBtn).toBeDisabled();
 
-  // 播放 → 播放置灰,暂停/停止可用
   await playBtn.click();
-  await expect(playBtn).toBeDisabled();
+  await expect(playBtn).toBeHidden();
+  await expect(pauseBtn).toBeVisible();
   await expect(pauseBtn).toBeEnabled();
   await expect(stopBtn).toBeEnabled();
 

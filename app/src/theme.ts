@@ -12,6 +12,7 @@ export const THEME_NAMES: Record<Theme, { zh: string; en: string }> = {
 /// 旧九套主题迁移:深邃暗色→暗房、清爽浅色→晨光、胶片暗房/复古暖棕/影院暗房→胶片,其余→暗房。
 export const THEME_MIGRATE: Record<string, Theme> = {
   dark: "dark",
+  film: "film",
   light: "light",
   filmlab: "film",
   sepia: "film",
@@ -23,7 +24,7 @@ export const THEME_MIGRATE: Record<string, Theme> = {
 };
 
 export function migrateTheme(t: unknown): Theme {
-  return THEME_MIGRATE[String(t)] ?? "dark";
+  return THEME_MIGRATE[String(t)] ?? "light";
 }
 
 const KEY = "veditor-theme";
@@ -67,9 +68,9 @@ export function setGlassEffect(on: boolean) {
   applyGlass(on);
 }
 
-/// 启动时恢复主题(默认暗色;旧主题名自动迁移)与毛玻璃开关。
+/// 启动时恢复主题(默认浅色;旧主题名自动迁移)与毛玻璃开关。
 export function initTheme() {
-  let t: Theme = "dark";
+  let t: Theme = "light";
   try {
     const saved = localStorage.getItem(KEY);
     if (saved) t = migrateTheme(saved);

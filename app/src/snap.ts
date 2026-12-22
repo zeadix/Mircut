@@ -59,11 +59,8 @@ export function buildFileBlocks(
   for (const v of videos) {
     const a =
       audios.find(
-        (x) => !usedAudio.has(x.id) && x.asset.asset_id === v.asset.asset_id && x.start === v.start
+        (x) => !usedAudio.has(x.id) && x.asset.asset_id === v.asset.asset_id && x.start === v.start && x.duration===v.duration
       ) ??
-      audios
-        .filter((x) => !usedAudio.has(x.id) && x.asset.asset_id === v.asset.asset_id)
-        .sort((p, q) => Math.abs(p.start - v.start) - Math.abs(q.start - v.start))[0] ??
       null;
     if (a) usedAudio.add(a.id);
     blocks.push({

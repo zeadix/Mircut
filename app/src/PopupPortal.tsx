@@ -80,7 +80,7 @@ function PopupPortalInner({ open, onClose, anchorRef, children, minWidth = 200, 
         padding: 6,
         fontSize: 12,
         color: "var(--text)",
-        boxShadow: "0 6px 24px rgba(0,0,0,0.5)",
+        boxShadow: "var(--shadow-pop)",
         zIndex: 1200,
         ...style,
       }}

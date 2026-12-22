@@ -1,22 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
 mod ai;
 mod cache;
 mod config;
 mod diag;
+mod dubbing;
+mod examples;
 mod export;
 mod fx;
 mod media;
 mod migrate;
 mod models;
+mod transcript;
 
 use crate::config::set_whisper_cli_path;
 use crate::models::install_whisper_engine;
 
-/// 软件更新:公开清单地址(release CI 生成并上传到 R2,内容格式见
-/// docs/latest.manifest.example.json)。
-const UPDATE_MANIFEST_URL: &str = "https://mircut.download.zeadix.com/latest.json";
-const UPDATE_SIG_URL: &str = "https://mircut.download.zeadix.com/latest.json.sig";
+mod updates;
 
 /// Ed25519 公钥(原始 32 字节),对应私钥只存在于 release CI 的
 /// `VEDITOR_UPDATE_SIGNING_KEY` secret。清单必须携带有效 detached 签名
@@ -26,68 +27,6 @@ const MANIFEST_SIGNING_PUBKEY: [u8; 32] = [
     0x3c, 0x45, 0x67, 0x3f, 0x63, 0x10, 0x80, 0xb6, 0x16, 0x5a, 0xf9, 0x53, 0xd8, 0x1c, 0xb7, 0x7d,
     0x4a, 0x2b, 0x2d, 0xda, 0xde, 0xe7, 0xf6, 0xad, 0xcc, 0x93, 0xf8, 0x8d, 0xde, 0x77, 0x1e, 0x84,
 ];
-
-#[derive(serde::Deserialize)]
-struct LatestManifest {
-    version: String,
-    #[serde(default)]
-    date: String,
-    /// 新版下载页(文件直链缺失时的兜底入口)。
-    #[serde(default)]
-    download_url: String,
-    #[serde(default)]
-    changes: Vec<String>,
-    #[serde(default)]
-    changes_en: Vec<String>,
-    /// 平台 -> 安装包/便携包直链(可选,老清单没有)。
-    #[serde(default)]
-    files: std::collections::BTreeMap<String, PlatformFiles>,
-}
-
-#[derive(serde::Deserialize)]
-struct PlatformFiles {
-    #[serde(default)]
-    installer: String,
-    #[serde(default)]
-    portable: String,
-}
-
-fn version_newer(remote: &str, current: &str) -> bool {
-    let parse = |s: &str| -> Vec<u64> {
-        s.trim_start_matches('v')
-            .split('.')
-            .filter_map(|n| n.parse::<u64>().ok())
-            .collect()
-    };
-    let (r, c) = (parse(remote), parse(current));
-    for i in 0..r.len().max(c.len()) {
-        let rv = r.get(i).copied().unwrap_or(0);
-        let cv = c.get(i).copied().unwrap_or(0);
-        if rv != cv {
-            return rv > cv;
-        }
-    }
-    false
-}
-
-/// 校验清单的 detached Ed25519 签名。签名缺失/不匹配一律拒绝;
-/// `VEDITOR_ALLOW_UNSIGNED_UPDATES=1` 仅用于本地调试(响亮告警)。
-fn verify_manifest_signature(manifest_bytes: &[u8]) -> Result<(), String> {
-    if std::env::var("VEDITOR_ALLOW_UNSIGNED_UPDATES").as_deref() == Ok("1") {
-        eprintln!("警告:更新清单签名校验已通过环境变量绕过(仅限本地调试)");
-        return Ok(());
-    }
-    let sig_b64 = ureq::get(UPDATE_SIG_URL)
-        .timeout(std::time::Duration::from_secs(10))
-        .call()
-        .map_err(|_| {
-            "更新清单缺少签名文件 (latest.json.sig),为防投毒已拒绝本次更新。请到官网手动下载。"
-                .to_string()
-        })?
-        .into_string()
-        .map_err(|_| "签名文件读取失败".to_string())?;
-    verify_signature_with(manifest_bytes, &sig_b64, &MANIFEST_SIGNING_PUBKEY)
-}
 
 /// 纯校验核心(公钥注入,便于测试在不持有发布私钥的情况下覆盖逻辑)。
 fn verify_signature_with(
@@ -112,167 +51,16 @@ fn verify_signature_with(
         .map_err(|_| "更新清单签名校验失败,可能被篡改。请到官网手动下载。".to_string())
 }
 
-/// 按当前平台从清单里挑直链:安装包优先,便携包兜底。
-fn platform_download_url(
-    files: &std::collections::BTreeMap<String, PlatformFiles>,
-) -> Option<String> {
-    let key = if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    };
-    files.get(key).and_then(|f| {
-        if !f.installer.trim().is_empty() {
-            Some(f.installer.trim().to_string())
-        } else if !f.portable.trim().is_empty() {
-            Some(f.portable.trim().to_string())
-        } else {
-            None
-        }
-    })
-}
-
-/// 检查更新:拉取公开清单并验签,与当前版本比较,返回新版双语更新说明;
-/// 有平台直链时 downloadUrl 直接指向安装包,否则退到官网下载页。
-#[tauri::command(async)]
-async fn check_update() -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let resp = ureq::get(UPDATE_MANIFEST_URL)
-            .timeout(std::time::Duration::from_secs(15))
-            .call()
-            .map_err(|e| format!("request failed: {e}"))?;
-        let manifest_bytes = {
-            use std::io::Read as _;
-            let mut buf = Vec::new();
-            resp.into_reader()
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("read failed: {e}"))?;
-            buf
-        };
-        verify_manifest_signature(&manifest_bytes)?;
-        let m: LatestManifest =
-            serde_json::from_slice(&manifest_bytes).map_err(|e| format!("parse failed: {e}"))?;
-        let current = env!("CARGO_PKG_VERSION");
-        let newer = version_newer(&m.version, current);
-        let download_url = platform_download_url(&m.files).unwrap_or(m.download_url);
-        Ok(serde_json::json!({
-            "updateAvailable": newer,
-            "latest": m.version,
-            "current": current,
-            "date": m.date,
-            "downloadUrl": download_url,
-            "changes": m.changes,
-            "changesEn": m.changes_en,
-        }))
-    })
-    .await
-    .map_err(|e| format!("task failed: {e}"))?
-}
-
-/// 下载更新安装包到系统下载目录,进度经 `update-download-progress` 事件推送
-/// ({percent, received, total},完成时附加 {done, path});完成后打开所在文件夹。
-#[tauri::command(async)]
-async fn download_update(app: tauri::AppHandle, url: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        use std::io::{Read, Write};
-        let resp = ureq::get(&url)
-            .timeout(std::time::Duration::from_secs(1800))
-            .call()
-            .map_err(|e| format!("request failed: {e}"))?;
-        let total: Option<u64> = resp
-            .header("Content-Length")
-            .and_then(|v| v.parse::<u64>().ok());
-        // 文件名取 URL 末段(剥掉查询串);避免路径穿越
-        let raw_name = url.rsplit('/').next().unwrap_or("veditor-update.bin");
-        let file_name: String = raw_name
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("veditor-update.bin")
-            .chars()
-            .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
-            .collect();
-        let file_name = if file_name.is_empty() {
-            "veditor-update.bin".to_string()
-        } else {
-            file_name
-        };
-        let home = std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .map_err(|_| "无法定位用户主目录".to_string())?;
-        let dir = std::path::Path::new(&home).join("Downloads");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败: {e}"))?;
-        let dest = dir.join(&file_name);
-        // 经 .part 中转:中断/失败不残留半截安装包冒充成品;完成后原子改名
-        let part = dir.join(format!("{file_name}.part"));
-        let mut file = std::fs::File::create(&part).map_err(|e| format!("写入失败: {e}"))?;
-        let mut reader = resp.into_reader();
-        let mut buf = [0u8; 64 * 1024];
-        let mut received: u64 = 0;
-        let mut last_pct: i64 = -1;
-        loop {
-            let n = reader.read(&mut buf).map_err(|e| {
-                let _ = std::fs::remove_file(&part);
-                format!("下载中断: {e}")
-            })?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n]).map_err(|e| {
-                let _ = std::fs::remove_file(&part);
-                format!("写入失败: {e}")
-            })?;
-            received += n as u64;
-            if let Some(total) = total {
-                let pct = (received as f64 / total as f64 * 100.0).round() as i64;
-                if pct != last_pct {
-                    last_pct = pct;
-                    let _ = tauri::Emitter::emit(
-                        &app,
-                        "update-download-progress",
-                        serde_json::json!({ "percent": pct, "received": received, "total": total }),
-                    );
-                }
-            }
-        }
-        std::fs::rename(&part, &dest).map_err(|e| format!("落盘失败: {e}"))?;
-        let _ = tauri::Emitter::emit(
-            &app,
-            "update-download-progress",
-            serde_json::json!({
-                "percent": 100, "done": true,
-                "path": dest.to_string_lossy(),
-            }),
-        );
-        // 打开所在文件夹,方便用户运行安装包
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt as _;
-            let _ = std::process::Command::new("explorer")
-                .raw_arg(format!("/select,\"{}\"", dest.display()))
-                .spawn();
-        }
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open")
-            .arg("-R")
-            .arg(&dest)
-            .spawn();
-        #[cfg(target_os = "linux")]
-        if let Some(parent) = dest.parent() {
-            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
-        }
-        Ok(dest.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| format!("task failed: {e}"))?
-}
-
+mod faces;
 mod packs;
 mod plugins;
 mod project;
 mod render;
+mod rhythm;
+mod rough_cut;
+mod scene;
 mod state;
+mod storyboard;
 mod subtitles;
 mod timeline;
 mod util;
@@ -337,6 +125,17 @@ use veditor_render::Renderer;
 // ---------- 导出 ----------
 
 fn main() {
+    let bridge = agent::Bridge::from_args();
+    let editor = if bridge.enabled() {
+        let state = agent::isolated(Default::default(), None);
+        if std::env::args_os().nth(3).as_deref() != Some(std::ffi::OsStr::new("--desktop")) {
+            bridge.serve(&state, None);
+            return;
+        }
+        state
+    } else {
+        AppState::default()
+    };
     // M2:fd 软上限提升到 min(硬上限, 16384)。大工程导出 = 数百个双流块输入
     // + 滤镜图进程,Linux 默认软限 1024 时实验实测 900 输入 OK / 1100 失败;
     // A2 共用输入已减半,此处再加安全余量。失败静默(容器/受限环境硬限可能同样低)。
@@ -470,7 +269,10 @@ fn main() {
     }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState::default()) // 自定义 veditor:// 协议:WebView 直接二进制加载预览帧,
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Pending::default())
+        .manage(bridge)
+        .manage(editor) // 自定义 veditor:// 协议:WebView 直接二进制加载预览帧,
         // 绕过 base64-over-IPC(大字符串高频传输致 WebKit 渲染进程崩溃)。
         .register_uri_scheme_protocol("veditor", |_app, request| {
             use tauri::http::{Response as HttpResponse, StatusCode};
@@ -510,6 +312,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             ping,
+            agent::agent_view,
+            agent::agent_resolve,
             read_text_file,
             write_text_file,
             read_media_base64,
@@ -519,11 +323,17 @@ fn main() {
             scan_media_dir,
             remove_asset,
             set_whisper_cli_path,
-            check_update,
-            download_update,
+            updates::check_update,
+            updates::download_update,
+            updates::install_update,
             install_whisper_engine,
             delete_asset_file,
             get_document,
+            snapshot_failed,
+            collect_project,
+            missing_sources,
+            relink_project,
+            export_cover,
             undo,
             redo,
             import_media,
@@ -544,6 +354,15 @@ fn main() {
             roll_edit,
             move_clips,
             drop_asset,
+            storyboard::append_shots,
+            storyboard::arrange_shots,
+            rough_cut::frame_shot,
+            faces::face_samples,
+            scene::scene_status,
+            rough_cut::sample_shot,
+            rough_cut::highlight_samples,
+            transcript::cut_transcript,
+            rough_cut::short_revision,
             drop_text,
             set_clip_text,
             list_fonts,
@@ -568,6 +387,7 @@ fn main() {
             transcribe,
             transcribe_cancel,
             transcribe_timeline,
+            apply_story_captions,
             apply_subtitle_segments,
             get_subtitles,
             set_subtitle_style,
@@ -579,6 +399,11 @@ fn main() {
             import_ass,
             export_ass,
             tts_synthesize,
+            dubbing::dub_line,
+            dubbing::discard_dub,
+            dubbing::apply_dub,
+            dubbing::voice_mix,
+            edit_subtitle_cues,
             separate_stems,
             stem_engine_status,
             auto_matting,
@@ -587,6 +412,8 @@ fn main() {
             save_project,
             open_project,
             new_project,
+            examples::open_example,
+            project_summary,
             list_recent_projects,
             get_project_path,
             import_jianying,
@@ -607,8 +434,8 @@ fn main() {
             set_lut,
             freeze_frame,
             tag_asset,
-            remove_silence,
             detect_beats,
+            rhythm::rhythm_map,
             list_text_overlays,
             add_text_overlay,
             article_to_video,
@@ -641,6 +468,7 @@ fn main() {
             }
         })
         .setup(|app| {
+            agent::attach(app.handle());
             // 缓存清扫:启动后台线程(延迟 5s 不抢启动);预览帧每 300 次生成再触发
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_secs(5));

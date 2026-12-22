@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
-import { Modal, Input, Button } from "antd";
+import { useEffect, useRef, useState } from "react";
+import { Modal } from "antd";
 import { invoke } from "@tauri-apps/api/core";
-import { save as saveDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { Model } from "flexlayout-react";
 import {
-  applyLayoutPresetByName,
+  activeLayoutName,
   loadLayoutPresets,
   saveLayoutPresets,
   setActiveLayoutName,
@@ -15,49 +15,46 @@ import {
 interface Props {
   open: boolean;
   onClose: () => void;
-  /** 当前 flexlayout 布局树(「保存当前布局」时序列化)。 */
   model: Model | null;
+  onSwitch: () => void;
+  onApply: (preset: LayoutPreset) => boolean;
 }
 
-interface Preset {
-  name: string;
-  savedAt: string;
-  json: unknown;
-}
-
-export default function LayoutsModal({ open, onClose, model }: Props) {
+export default function LayoutsModal({ open, onClose, model, onSwitch, onApply }: Props) {
   const [presets, setPresets] = useState<Record<string, LayoutPreset>>({});
+  const inputRef = useRef<HTMLInputElement>(null);
   const [saveName, setSaveName] = useState("");
   const [msg, setMsg] = useState("");
 
-  // 每次打开时刷新已保存方案列表
+  const [removing, setRemoving] = useState<string | null>(null);
   useEffect(() => {
-    if (open) setPresets(loadLayoutPresets());
+    if (!open) return;
+    setPresets(loadLayoutPresets());
+    setMsg("");
+    setSaveName("");
+    setRemoving(null);
   }, [open]);
 
+  const name = saveName.trim();
+  const exists = Object.prototype.hasOwnProperty.call(presets, name);
   const saveAs = () => {
-    const n = saveName.trim();
-    if (!n || !model) return;
-    const p = loadLayoutPresets();
-    p[n] = { name: n, savedAt: new Date().toISOString().slice(0, 10), json: model.toJson() };
-    saveLayoutPresets(p);
-    setPresets({ ...p });
-    setMsg(`已保存:${n}`);
-  };
-
-  const apply = (n: string) => {
-    const preset = loadLayoutPresets()[n];
-    if (!preset) return;
-    localStorage.setItem("veditor-dock-layout", JSON.stringify(preset.json));
-    setActiveLayoutName(n);
-    window.location.reload();
+    if (!name || !model) return;
+    const next = { ...presets, [name]: { name, savedAt: new Date().toISOString().slice(0, 10), json: model.toJson() } };
+    saveLayoutPresets(next);
+    setPresets(next);
+    inputRef.current?.focus();
+    setSaveName("");
+    setMsg("已保存「" + name + "」");
   };
 
   const del = (n: string) => {
-    const p = loadLayoutPresets();
-    delete p[n];
-    saveLayoutPresets(p);
-    setPresets({ ...p });
+    const next = { ...presets };
+    delete next[n];
+    saveLayoutPresets(next);
+    if (activeLayoutName() === n) setActiveLayoutName("");
+    setPresets(next);
+    setRemoving(null);
+    setMsg("已删除「" + n + "」，当前工作区保持不变");
   };
 
   const exportOne = async (n: string) => {
@@ -66,7 +63,7 @@ export default function LayoutsModal({ open, onClose, model }: Props) {
     try {
       const path = await saveDialog({
         defaultPath: `${n}.${LAYOUT_FILE_EXT}`,
-        filters: [{ name: "MirCut Layout", extensions: ["velayout"] }],
+        filters: [{ name: "MirCut Layout", extensions: ["json", "velayout"] }],
       });
       if (!path) return;
       await invoke("write_text_file", {
@@ -79,53 +76,47 @@ export default function LayoutsModal({ open, onClose, model }: Props) {
     }
   };
 
-  const importOne = async () => {
-    try {
-      const picked = await openDialog({
-        multiple: false,
-        filters: [{ name: "MirCut Layout", extensions: ["velayout"] }],
-      });
-      const path = Array.isArray(picked) ? picked[0] : picked;
-      if (!path) return;
-      const content = await invoke<string>("read_text_file", { path });
-      const obj = JSON.parse(content) as { name?: string; savedAt?: string; layout?: unknown };
-      if (!obj?.name || !obj?.layout) {
-        setMsg("文件格式无效(缺少 name/layout)");
-        return;
-      }
-      const p = loadLayoutPresets();
-      p[obj.name] = { name: obj.name, savedAt: obj.savedAt ?? new Date().toISOString().slice(0, 10), json: obj.layout };
-      saveLayoutPresets(p);
-      setPresets({ ...p });
-      setMsg(`已导入:${obj.name}`);
-    } catch (e) {
-      setMsg(`导入失败:${String(e).slice(0, 120)}`);
-    }
-  };
-
   const names = Object.keys(presets).sort((a, b) => a.localeCompare(b, "zh"));
 
   return (
     <Modal open={open} title="布局方案" footer={null} onCancel={onClose} width={520}>
-      <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
-        <Input
-          placeholder="输入新方案名称(保存当前布局)…"
-          value={saveName}
-          onChange={(e) => setSaveName(e.target.value)}
-          onPressEnter={saveAs}
-        />
-        <Button type="primary" onClick={saveAs}>保存当前布局</Button>
+      <div className="layout-manager" onKeyDown={event => {
+        // 从菜单连续切换方案时，焦点所在的面板先处理 Escape。
+        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        event.stopPropagation();
+        event.preventDefault();
+        if (removing) setRemoving(null);
+        else onClose();
+      }}>
+        {model ? (
+          <form onSubmit={e => { e.preventDefault(); saveAs(); }}>
+            <input ref={inputRef} className="ti" aria-label="方案名称" placeholder="为当前自由停靠布局命名" maxLength={40}
+              value={saveName} onChange={e => setSaveName(e.target.value)} />
+            <button className="btn primary" disabled={!name}>{exists ? "覆盖同名方案" : "保存当前布局"}</button>
+          </form>
+        ) : (
+          <div className="layout-hint">
+            <span>标准布局会自动记住面板尺寸。要保存不同的面板组合，请先切换到自由停靠布局。</span>
+            <button className="btn" onClick={onSwitch}>切换到自由停靠布局</button>
+          </div>
+        )}
+        <h3>自由停靠布局</h3>
+        {!names.length && <span>暂无已保存方案</span>}
+        {names.map(n => (
+          <div key={n} className="preset-row">
+            <div><strong>{n}</strong><span>{presets[n].savedAt}</span></div>
+            {removing === n ? <>
+              <button className="btn" onClick={() => setRemoving(null)}>取消</button>
+              <button className="btn danger" onClick={() => del(n)}>确认删除</button>
+            </> : <>
+              <button className="btn" onClick={() => { if (!onApply(presets[n])) setMsg("无法应用此方案，原布局已保留"); }}>应用</button>
+              <button className="btn" onClick={() => exportOne(n)}>导出</button>
+              <button className="btn danger" onClick={() => setRemoving(n)}>删除</button>
+            </>}
+          </div>
+        ))}
+        <span role="status">{msg}</span>
       </div>
-      {names.length === 0 && <div style={{ color: "var(--text-dim)", fontSize: 12 }}>暂无已保存方案</div>}
-      {names.map((n) => (
-        <div key={n} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
-          <span style={{ flex: 1, fontSize: 12.5 }}>{n}</span>
-          <span style={{ fontSize: 11, color: "var(--text-dim)" }}>{presets[n].savedAt}</span>
-          <Button size="small" onClick={() => apply(n)}>应用</Button>
-          <Button size="small" onClick={() => exportOne(n)}>导出</Button>
-          <Button size="small" danger onClick={() => del(n)}>删除</Button>
-        </div>
-      ))}
     </Modal>
   );
 }

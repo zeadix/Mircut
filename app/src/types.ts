@@ -108,6 +108,7 @@ export interface ClipAnim {
 }
 
 export interface ClipFx {
+  duck_voice?:boolean;
   opacity: Animatable;
   scale: Animatable;
   rotate: Animatable;
@@ -123,6 +124,8 @@ export interface ClipFx {
   mask?: Mask;
   blend_mode?: "Normal" | "Multiply" | "Screen" | "Overlay" | "Darken" | "Lighten" | "Difference" | "Addition";
   rect?: FxRect;
+  fill_anchor?: number;
+  follow_path?: [number, number, number][];
   /// AI 人像抠像(RVM alpha 序列)。
   alpha_matting?: AlphaMatting;
   /// 入场动画(片段开头 dur_secs 内)。

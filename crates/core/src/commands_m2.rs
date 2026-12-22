@@ -219,6 +219,8 @@ impl Command for SetSpeed {
                     || (doc.track(&c.track_id).map(|t| t.kind) == Some(crate::TrackKind::File)
                         && x.track_id == c.track_id
                         && x.asset.asset_id == c.asset.asset_id
+                        && x.start == c.start
+                        && x.duration == c.duration
                         && (x.asset.source_in - c.asset.source_in).abs() < 1e-6
                         && (x.asset.source_out - c.asset.source_out).abs() < 1e-6
                         && x.lane != c.lane)
@@ -1131,7 +1133,12 @@ mod tests {
         stack.execute(&mut doc, Box::new(crate::AddClip { clip: v }));
         stack.execute(&mut doc, Box::new(crate::AddClip { clip: a }));
 
+        let mut repeated = doc.clip("c1a").unwrap().clone();
+        repeated.id = "again".into();
+        repeated.start = 300;
+        doc.clips.push(repeated);
         stack.execute(&mut doc, Box::new(SetSpeed::new("c1", 2.0)));
+        assert_eq!(doc.clip("again").unwrap().duration, 300);
         // 10s 块 × 1/2 = 5s:视频块与音频配对块同步缩放 + 同步速度
         assert_eq!(doc.clip("c1").unwrap().duration, 150);
         assert_eq!(doc.clip("c1a").unwrap().duration, 150);

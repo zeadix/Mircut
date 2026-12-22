@@ -1,3 +1,6 @@
+import { audioFormats, videoFormats, fixedEncoders, encoderAllowed, pickEncoder, fileBase, fileWithFormat } from "./exportFormats";
+import { X, UploadSimple } from "@phosphor-icons/react";
+import { homeDir, join, videoDir } from "@tauri-apps/api/path";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -8,6 +11,7 @@ import { useLang } from "./useLang";
 import PopupSelect, { type PopupSelectOption } from "./PopupSelect";
 
 interface Props {
+  simple?: boolean;
   doc: Document;
   fps: number;
   onClose: () => void;
@@ -75,33 +79,11 @@ const HW_VENDOR: [string, string][] = [
   ["vaapi", "VAAPI"],
   ["amf", "AMF"],
 ];
-/// 容器清单与兼容矩阵(webm 仅 VP9/AV1;mp4/mov 不允许 VP9;mkv 全兼容;gif 内置编码)。
-const FORMATS: [string, string][] = [
-  ["mp4", "MP4"],
-  ["mkv", "MKV"],
-  ["webm", "WebM"],
-  ["mov", "MOV"],
-  ["gif", "GIF 动图"],
-];
-/// 仅音频容器(全部免版税/专利过期;mp3 专利 2017 年已到期)。
-const AUDIO_FORMATS: [string, string][] = [
-  ["wav", "WAV(无损)"],
-  ["flac", "FLAC(无损)"],
-  ["ogg", "OGG"],
-  ["mp3", "MP3"],
-  ["m4a", "M4A"],
-];
 /// 免版税软编优先级(一键免版税预设按可用性依次挑选)。
 const ROYALTY_FREE = ["libsvtav1", "libaom-av1", "libvpx-vp9"];
-function encoderAllowed(vcodec: string, format: string): boolean {
-  if (format === "gif") return true; // GIF 内置编码,忽略选择
-  if (format === "webm") return vcodec === "libvpx-vp9" || vcodec.includes("av1");
-  if (format === "mp4" || format === "mov") return vcodec !== "libvpx-vp9";
-  return true;
-}
 /// 质量 1-100 -> 数值(crf/qp 同刻度;q50≈20)
 function qualityToValue(q: number): number {
-  return Math.round(34.3 - 0.286 * Math.min(100, Math.max(1, q)));
+  return Math.min(32, Math.max(14, Math.round(34.3 - 0.286 * Math.min(100, Math.max(1, q)))));
 }
 function hwLabel(id: string): string {
   const codec = HW_PREFIX.find(([p]) => id.startsWith(p))?.[1] ?? "";
@@ -109,16 +91,26 @@ function hwLabel(id: string): string {
   return `${codec} ${vendor}`.trim();
 }
 
-function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
-  const [exportPath, setExportPath] = useState("/tmp/veditor-export.mp4");
+function ExportDialogInner({ doc, fps, onClose, onStatus, simple }: Props) {
+  const dialog = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const previous = document.activeElement;
+    dialog.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+    };
+  }, []);
+  const [advanced, setAdvanced] = useState(!simple);
+  const [warning, setWarning] = useState("");
+  const [exportPath, setExportPath] = useState(() => `MirCut-${Date.now()}.mp4`);
   const [exportCmd, setExportCmd] = useState("");
   const [presets, setPresets] = useState<api.ExportPresetInfo[]>([]);
-  const [presetIdx, setPresetIdx] = useState(0);
+  const [presetIdx, setPresetIdx] = useState(-1);
   const [loudness, setLoudness] = useState(false);
   /// 视频编码器(默认软编 libx264;软编/硬编按本机 ffmpeg 试编探测)。
   const [vcodec, setVcodec] = useState("libx264");
   const [encoders, setEncoders] = useState<api.DetectedEncoders | null>(null);
-  /// 容器格式(mp4/mkv/webm/mov/gif;与编码器兼容联动)。
+  /// 格式变化时自动选取本机兼容的编码器。
   const [format, setFormat] = useState("mp4");
   /// 仅音频导出容器。
   const [audioFormat, setAudioFormat] = useState("mp3");
@@ -134,6 +126,10 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
   useLang(); // 订阅语言变更
 
   useEffect(() => {
+    const initial = exportPath;
+    videoDir().catch(() => homeDir()).then(dir => join(dir, initial))
+      .then(path => setExportPath(prev => prev === initial ? path : prev))
+      .catch(() => {});
     api.listExportPresets().then(setPresets).catch(() => {});
     // 编码器探测(软编 + 硬编;此前下拉永远只有 libx264)
     api.detectEncoders().then(setEncoders).catch(() => {});
@@ -156,13 +152,31 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
 
   const preset = presets[presetIdx];
   const busy = activeId !== null;
+  const compatible = pickEncoder(format, vcodec, encoders);
+  const fixed = fixedEncoders[vcodec];
+  useEffect(() => {
+    if (compatible && compatible !== vcodec) setVcodec(compatible);
+  }, [compatible, vcodec]);
+  useEffect(() => setExportCmd(""), [format, vcodec, exportPath, quality, loudness, presetIdx]);
+
+  function changeFormat(next: string, preferred = vcodec) {
+    const encoder = pickEncoder(next, preferred, encoders);
+    if (!encoder) {
+      setWarning("本机缺少该格式所需的编码器或封装器，请换一种格式");
+      return;
+    }
+    setFormat(next);
+    setVcodec(encoder);
+    setExportPath(p => fileWithFormat(p, next));
+    setWarning("");
+  }
 
   const req: api.ExportRequest = useMemo(
     () => ({
       outPath: exportPath,
       // 合成分辨率 = 预览窗口设置的画布分辨率(导出与预览所见即所得)
-      width: doc.width ?? 1280,
-      height: doc.height ?? 720,
+      width: preset?.width ?? doc.width ?? 1280,
+      height: preset?.height ?? doc.height ?? 720,
       fps: preset?.fps ?? Math.round(fps),
       quality,
       format,
@@ -218,16 +232,33 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
     })();
   }, [queue, paused, onStatus]);
 
-  function checkTimeline(): boolean {
+  function checkTimeline(audioOnly = false): boolean {
+    setWarning("");
+    if (audioOnly ? encoders?.unavailable_formats?.includes(audioFormat) : !compatible) {
+      setWarning("本机缺少该格式所需的编码器或封装器，请换一种格式");
+      return false;
+    }
+    if (!audioOnly && !exportPath.toLowerCase().endsWith("." + format)) {
+      setWarning("文件名应以 ." + format + " 结尾，也可通过「输出格式」切换格式");
+      return false;
+    }
+    if (!/^(?:[a-z]:[\\/]|\/|\\\\)/i.test(exportPath)) {
+      setWarning("请先选择保存位置");
+      return false;
+    }
     if (doc.clips.length === 0) {
-      onStatus("时间轴为空:请先添加素材");
+      setWarning("时间轴为空，请先添加素材");
       return false;
     }
     const hasAudio = doc.clips.some((c) => {
       const a = doc.assets.find((x) => x.id === c.asset.asset_id);
       return a?.has_audio && !c.muted;
     });
-    if (!hasAudio) onStatus("提示:未检测到有效音频,将导出纯视频");
+    if (!hasAudio && audioOnly) {
+      setWarning("时间轴上没有可用的音频，请检查音轨及静音设置");
+      return false;
+    }
+    if (!hasAudio) onStatus("未检测到有效音频，将导出纯视频");
     return true;
   }
 
@@ -248,39 +279,24 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
 
   function onEnqueue() {
     if (!checkTimeline()) return;
-    const file = exportPath.split("/").pop() ?? exportPath;
+    const file = exportPath.split(/[\\/]/).pop() ?? exportPath;
     void enqueue(req, `${file} · ${preset?.name ?? "自定义"}`);
   }
 
   /// 一键免版税:WebM 容器 + 首个实测可用的免版税编码(AV1 优先,VP9 兜底)。
   function onRoyaltyFree() {
-    const usable = encoders?.software ?? [];
-    const pick = ROYALTY_FREE.find((id) => id === "libvpx-vp9" || usable.includes(id));
-    if (pick) setVcodec(pick);
-    setFormat("webm");
-    const dot = exportPath.lastIndexOf(".");
-    const ext = `.${"webm"}`;
-    setExportPath(dot > exportPath.lastIndexOf("/") ? exportPath.slice(0, dot) + ext : exportPath + ext);
-    onStatus(`已切换免版税预设:WebM · ${pick === "libvpx-vp9" ? "VP9" : "AV1"} + Opus`);
+    const pick = ROYALTY_FREE.find(id => !encoders || encoders.software.includes(id));
+    if (!pick || encoders?.unavailable_formats?.includes("webm")) {
+      setWarning("本机缺少 WebM 所需的编码器或封装器");
+      return;
+    }
+    changeFormat("webm", pick);
+    onStatus("已切换至 WebM · " + (pick === "libvpx-vp9" ? "VP9" : "AV1") + " + Opus");
   }
 
-  /// 仅音频导出:混音全部未静音音频轨,编码按容器自动选择。
   function onEnqueueAudio() {
-    if (doc.clips.length === 0) {
-      onStatus("时间轴为空:请先添加素材");
-      return;
-    }
-    const hasAudio = doc.clips.some((c) => {
-      const a = doc.assets.find((x) => x.id === c.asset.asset_id);
-      return a?.has_audio && !c.muted;
-    });
-    if (!hasAudio) {
-      onStatus("时间轴上没有可用音频(全部静音或无音轨),无法导出音频");
-      return;
-    }
-    const dot = exportPath.lastIndexOf(".");
-    const base = dot > exportPath.lastIndexOf("/") ? exportPath.slice(0, dot) : exportPath;
-    const outPath = `${base}_audio.${audioFormat}`;
+    if (!checkTimeline(true)) return;
+    const outPath = fileBase(exportPath) + "_audio." + audioFormat;
     void enqueue(
       { ...req, audioOnly: true, format: audioFormat, outPath },
       `${outPath.split("/").pop()} · 仅音频`
@@ -309,7 +325,7 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
 
   function onPublish(platform: "bilibili" | "douyin") {
     if (!checkTimeline()) return;
-    const file = exportPath.split("/").pop() ?? exportPath;
+    const file = exportPath.split(/[\\/]/).pop() ?? exportPath;
     void enqueue(req, `${file} · ${platform === "bilibili" ? "B站" : "抖音"}发布`, platform);
   }
 
@@ -335,43 +351,66 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
 
   return (
     <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        background: "rgba(0,0,0,0.5)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        zIndex: 1100,
+      ref={dialog}
+      tabIndex={-1}
+      role="dialog" aria-modal="true" aria-label="导出视频"
+      onKeyDown={e => {
+        if (e.defaultPrevented || document.querySelector("[data-select-popup]")) return;
+        if (e.key === "Escape" && !busy && !runningRef.current) {
+          e.preventDefault();
+          onClose();
+        }
+        if (e.key !== "Tab") return;
+        const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>(
+          'button:enabled,input:enabled,select:enabled,textarea:enabled,a[href],[tabindex="0"]'
+        )).filter(el => el.getClientRects().length > 0);
+        const first = items[0], last = items[items.length - 1];
+        if (!first || e.target === e.currentTarget || e.target === (e.shiftKey ? first : last)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first)?.focus();
+        }
       }}
+      className="export-backdrop"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
-      <div
-        style={{
-          background: "var(--card)",
-          border: "1px solid var(--border-strong)",
-          borderRadius: "var(--radius-pop)",
-          padding: 18,
-          width: 480,
-          maxHeight: "84vh",
-          overflowY: "auto",
-          fontSize: 12,
-          color: "var(--text)",
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center" }}>
-          <strong style={{ fontSize: 14 }}>{t("export.title")}</strong>
-          <span style={{ flex: 1 }} />
-          <button className="btn" onClick={onClose} disabled={busy}>
-            ✕
+      <div className="export-sheet">
+        <header>
+          <strong>{t("export.title")}</strong>
+          <button className="btn icon" aria-label="关闭导出窗口" title="关闭导出窗口" onClick={onClose} disabled={busy}>
+            <X />
           </button>
-        </div>
+        </header>
 
+        {simple && <div className="story-row export-summary">
+          <span>{req.width} × {req.height} · {req.fps} fps</span>
+          <button className="btn" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
+            {advanced ? "收起高级设置" : "高级设置"}
+          </button>
+        </div>}
+        <label className="story-row">
+          输出格式
+          <PopupSelect
+            testId="export-format"
+            wrapStyle={{ flex: 1 }}
+            value={format}
+            onChange={changeFormat}
+            title="输出格式，自动匹配本机编码器"
+            options={videoFormats.map(({ ext, label }) => {
+              const available = pickEncoder(ext, vcodec, encoders);
+              return {
+                value: ext,
+                label: available ? label : label + "（本机不可用）",
+                disabled: !available,
+              };
+            })}
+          />
+          {advanced && <button type="button" className="btn" onClick={onRoyaltyFree} title="WebM · AV1 或 VP9 + Opus">
+            免版税
+          </button>}
+        </label>
+        {advanced && <>
         {/* 平台预设 */}
         <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {t("export.preset")}
@@ -380,10 +419,10 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
             wrapStyle={{ flex: 1 }}
             value={String(presetIdx)}
             onChange={(v) => setPresetIdx(Number(v))}
-            options={presets.map((p, i) => ({
+            options={[{value: "-1", label: `跟随画布 (${doc.width}×${doc.height} @ ${Math.round(fps)})`}, ...presets.map((p, i) => ({
               value: String(i),
               label: `${p.name} (${p.width}x${p.height}@${p.fps})`,
-            }))}
+            }))]}
           />
         </label>
 
@@ -394,24 +433,21 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
             testId="export-encoder"
             wrapStyle={{ flex: 1 }}
             value={vcodec}
-            disabled={format === "gif"}
-            onChange={(next) => {
-              setVcodec(next);
-              // 编码器与当前容器不兼容时自动切到 MKV(全兼容)
-              if (!encoderAllowed(next, format)) setFormat("mkv");
-            }}
+            disabled={!!fixed || !encoders}
+            onChange={setVcodec}
             title={
               format === "gif"
                 ? "GIF 使用内置编码器,无需选择"
                 : "仅列出本机试编可用的编码器;免版税组商用无忧,H.265 有专利池授权风险"
             }
             options={
+              fixed ? [{ value: vcodec, label: fixed + "（自动）" }] :
               encoders === null
-                ? [{ value: "libx264", label: "检测编码器中…" }]
+                ? [{ value: vcodec, label: "检测编码器中…" }]
                 : ([
                     ...SW_GROUPS.flatMap((g) => {
                       const usableInGroup = g.encoders.filter(
-                        ([id]) => id === "libx264" || (encoders!.software ?? []).includes(id)
+                        ([id]) => encoders!.software.includes(id)
                       );
                       if (usableInGroup.length === 0) return [];
                       return usableInGroup.map(([id, label]) => ({
@@ -428,7 +464,7 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
                       group: "硬件加速",
                       disabled: !encoderAllowed(id, format),
                     })),
-                    ...(encoders!.unavailable ?? []).map((id) => ({
+                    ...(encoders!.unavailable ?? []).filter(id => !fixedEncoders[id]).map((id) => ({
                       value: id,
                       label: `${hwLabel(id) || id}(本机不可用)`,
                       group: "本机不可用(试编失败)",
@@ -439,33 +475,6 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
           />
         </label>
 
-        {/* 容器格式(与编码器兼容联动;不合法组合禁用)+ 一键免版税 */}
-        <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          容器
-          <PopupSelect
-            testId="export-format"
-            wrapStyle={{ flex: 1 }}
-            value={format}
-            onChange={(next) => {
-              setFormat(next);
-              // 切换容器自动替换输出扩展名
-              const ext = `.${next}`;
-              setExportPath((p) => {
-                const dot = p.lastIndexOf(".");
-                return dot > p.lastIndexOf("/") ? p.slice(0, dot) + ext : p + ext;
-              });
-            }}
-            title="输出容器格式"
-            options={FORMATS.map(([id, label]) => ({
-              value: id,
-              label: `${label}${!encoderAllowed(vcodec, id) ? "(与当前编码器不兼容)" : ""}`,
-              disabled: !encoderAllowed(vcodec, id),
-            }))}
-          />
-          <button className="btn" onClick={onRoyaltyFree} title="WebM 容器 + AV1/VP9 + Opus,全部免版税可商用">
-            免版税
-          </button>
-        </label>
         {format === "gif" && (
           <div style={{ color: "var(--text-dim)", fontSize: 11 }}>
             GIF 动图:无音频,自动限 15fps / 640 宽;质量滑条控制调色板颜色数
@@ -487,6 +496,7 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
           <span style={{ fontSize: 11, color: "var(--text-dim)", width: 60, flexShrink: 0 }}>
             {format === "gif"
               ? `${quality} ≈ ${Math.min(256, Math.max(32, Math.round(((32 - qualityToValue(quality)) / 18) * 224)) + 32)} 色`
+              : fixed ? String(quality)
               : `${quality} ≈ CRF ${qualityToValue(quality)}`}
           </span>
         </label>
@@ -508,14 +518,19 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
             wrapStyle={{ flex: 1 }}
             value={audioFormat}
             onChange={(v) => setAudioFormat(v)}
-            title="WAV/FLAC/OGG 免版税;MP3 专利已过期;M4A 兼容 Apple"
-            options={AUDIO_FORMATS.map(([id, label]) => ({ value: id, label }))}
+            title="导出混音，WAV、FLAC 和 AIFF 为无损格式"
+            options={audioFormats.map(({ ext, label }) => {
+              const disabled = encoders?.unavailable_formats?.includes(ext);
+              return { value: ext, label: disabled ? label + "（本机不可用）" : label, disabled };
+            })}
           />
           <button className="btn" onClick={onEnqueueAudio} disabled={busy}>
             导出音频
           </button>
         </label>
 
+        </>}
+        {warning && <div role="alert">{warning}</div>}
         {/* 输出路径 */}
         <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {t("export.path")}
@@ -531,7 +546,7 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
         </label>
 
         {/* 命令预览 */}
-        <div>
+        <div hidden={!advanced}>
           <button className="btn" onClick={onPreviewCmd}>
             {t("export.cmdPreview")}
           </button>
@@ -558,9 +573,9 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
         </div>
 
         {/* 队列 */}
-        <fieldset style={{ borderColor: "var(--border)" }}>
+        <fieldset hidden={!advanced && !queue.length} style={{ borderColor: "var(--border)" }}>
           <legend>{t("export.queue")}({pendingCount})</legend>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+          {advanced && <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
             <button className="btn" onClick={onEnqueue} disabled={busy}>
               {t("export.enqueue")}
             </button>
@@ -579,7 +594,7 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
                 {t("export.cleanup")}
               </button>
             )}
-          </div>
+          </div>}
           {queue.length === 0 && (
             <div style={{ color: "var(--text-dim)" }}>{t("export.queueEmpty")}</div>
           )}
@@ -665,17 +680,18 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
           </div>
         </fieldset>
 
-        {/* 操作行 */}
-        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <div className="export-actions">
           <button className="btn" onClick={onClose} disabled={busy}>
             {t("export.close")}
           </button>
+          {advanced && <>
           <button className="btn" onClick={() => onPublish("douyin")}>
             {t("export.publishDouyin")}
           </button>
           <button className="btn" onClick={() => onPublish("bilibili")}>
             {t("export.publishBili")}
           </button>
+          </>}
           {/* 主操作:导出到上方配置的路径(入队即开始,队列自动执行) */}
           <button
             className="btn primary"
@@ -683,7 +699,7 @@ function ExportDialogInner({ doc, fps, onClose, onStatus }: Props) {
             title={`导出到 ${exportPath}`}
             onClick={onEnqueue}
           >
-            {busy ? t("export.exporting") : t("export.start")}
+            <UploadSimple />{busy ? t("export.exporting") : t("export.start")}
           </button>
         </div>
       </div>

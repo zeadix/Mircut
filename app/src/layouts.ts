@@ -37,14 +37,3 @@ export function activeLayoutName(): string {
 export function setActiveLayoutName(name: string) {
   localStorage.setItem(LAYOUT_ACTIVE_KEY, name);
 }
-
-/** 应用方案:写入生效布局并刷新整页(布局树重建最可靠)。 */
-export function applyLayoutPresetByName(name: string): boolean {
-  const p = loadLayoutPresets();
-  const preset = p[name];
-  if (!preset) return false;
-  localStorage.setItem("veditor-dock-layout", JSON.stringify(preset.json));
-  setActiveLayoutName(name);
-  window.location.reload();
-  return true;
-}

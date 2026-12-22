@@ -99,7 +99,7 @@ pub(crate) fn uuid_of(path: &str) -> u64 {
 }
 
 pub(crate) fn env_has(bin: &str) -> bool {
-    std::process::Command::new("which")
+    std::process::Command::new(if cfg!(windows) { "where" } else { "which" })
         .arg(bin)
         .output()
         .map(|o| o.status.success())

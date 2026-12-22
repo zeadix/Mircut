@@ -306,6 +306,9 @@ impl Default for FxRect {
 /// 片段特效属性(M2 挂在 Clip 的可选扩展)。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ClipFx {
+    /// 只在旁白期间降低背景音，不改动原音量或关键帧。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub duck_voice: bool,
     pub opacity: Animatable,
     pub scale: Animatable,
     pub rotate: Animatable,
@@ -320,6 +323,12 @@ pub struct ClipFx {
     /// 画面矩形(画中画尺寸/位置;None = 铺满)。
     #[serde(default)]
     pub rect: Option<FxRect>,
+    /// 主轨等比裁满时，余量的裁切位置 (0 左/上，1 右/下)。显式矩形优先。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_anchor: Option<f64>,
+    /// (素材秒数，归一化中心 x、y)。空值表示固定构图。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_path: Vec<(f64, f64, f64)>,
     /// 色度抠像(默认关闭)。
     #[serde(default)]
     pub chroma_key: ChromaKey,

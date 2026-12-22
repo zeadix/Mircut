@@ -1,8 +1,12 @@
+import { frameUrl } from "./frameUrl";
+import { followAnchor } from "./faceTracking";
+import { mainTrack } from "./story";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import PlaybackVideo from "./PlaybackVideo";
 import { invoke } from "@tauri-apps/api/core";
 import type { ChromaKey, Clip, ClipAnimKind, ColorGrade, Document, FxRect, LutApply, Mask, TextClipData, Transition } from "./types";
 import { sourceSecsAt, valueAt } from "./anim";
-import { Crosshair, FrameCorners, Magnet, ChartLine } from "@phosphor-icons/react";
+import { ArrowClockwise, Crosshair, FrameCorners, Magnet, ChartLine } from "@phosphor-icons/react";
 import { perfMarkCacheHit, perfMarkDropped, perfMarkFetch, perfMarkLatency, perfMarkShown } from "./perfStats";
 import { PerfOverlay } from "./PerfOverlay";
 
@@ -36,6 +40,7 @@ interface Props {
   onToggleAutoSelect?: () => void;
   onToggleEditMode?: () => void;
   onToggleSnap?: () => void;
+  playSpeed?:number;
   renderMode: "proxy" | "realtime";
   /// 素材直读预览(媒体库单击):非空时优先于时间轴取帧。
   assetPreview: { path: string; secs: number } | null;
@@ -57,13 +62,8 @@ interface Props {
 
 type SeekResp = { jpeg_path: string | null; error: string | null };
 
-/// 帧文件 -> veditor:// 协议 URL(WebView 二进制直载,零 IPC 负载)。
-function frameUrl(path: string): string {
-  return `veditor://preview/${encodeURIComponent(path)}`;
-}
-
 /// ===== 层帧 LRU 缓存(播放流畅度的核心) =====
-/// 键 = "素材路径|20Hz 秒桶"。命中则零 IPC 零解码直接换帧;
+/// 键 = "素材路径|素材毫秒"。命中则零 IPC 零解码直接换帧;
 /// 播放预取与循环回放都从这里吃红利。上限防止长期编辑内存无界。
 const frameCache = new Map<string, string>();
 const FRAME_CACHE_MAX = 300;
@@ -100,26 +100,6 @@ const BLEND_CSS: Record<string, string> = {
   Addition: "plus-lighter",
 };
 
-/// 调色 -> CSS filter 近似(导出为 eq/colortemperature,此处目测近似)。
-function gradeFilter(g?: ColorGrade): string | undefined {
-  if (!g) return undefined;
-  const b = g.brightness ?? 0;
-  const c = g.contrast ?? 1;
-  const s = g.saturation ?? 1;
-  const t = g.temperature ?? 0;
-  if (b === 0 && c === 1 && s === 1 && t === 0) return undefined;
-  const parts = [
-    `brightness(${(1 + b).toFixed(3)})`,
-    `contrast(${c.toFixed(3)})`,
-    `saturate(${s.toFixed(3)})`,
-  ];
-  if (t > 0.01) parts.push(`sepia(${Math.min(1, t * 0.35).toFixed(3)})`);
-  if (t < -0.01) {
-    parts.push(`hue-rotate(${(t * 18).toFixed(1)}deg) saturate(${(1 + -t * 0.15).toFixed(3)})`);
-  }
-  return parts.join(" ");
-}
-
 /// 矩形蒙版 -> CSS clip-path inset(线性蒙版/反选暂不预览)。
 function maskClip(mask?: Mask): string | undefined {
   if (!mask || mask.kind !== "Rect" || mask.invert) return undefined;
@@ -143,7 +123,7 @@ function deriveRect(c: Clip, tLocalTicks: number, native: FxRect | null): { rect
   if (!anim && rect) {
     r = rect;
   } else if (!anim) {
-    // 无 rect:素材按自身分辨率落画布(新建片段默认);旧素材无尺寸信息时回退旧模型小窗
+    // 无 rect:主轨等比适配画布，叠加层按素材尺寸显示;旧素材无尺寸信息时回退旧模型小窗
     r = native ?? { x: 0.72 * (1 - 0.35) + 0.35 / 2, y: 0.72 * (1 - 0.35) + 0.35 / 2, w: 0.35, h: 0.35 };
   } else if (rect) {
     r = {
@@ -201,6 +181,7 @@ interface Layer {
   assetH: number | null;
   /// 强行拉伸(rect.stretch;"全屏平铺"):层框内不保比例填充。
   stretch: boolean;
+  fillAnchor?: number;
   /// 文字片段(Some = 渲染为文本而非帧图)。
   text?: TextClipData;
   /// 预览帧 fx 子集(抠像/调色/LUT,烧进帧由后端处理;null = 无)。
@@ -221,8 +202,6 @@ interface Layer {
   opacity: number;
   /// CSS mix-blend-mode(未设置 = 正常)。
   blend?: string;
-  /// CSS filter(调色近似)。
-  filter?: string;
   /// 旋转角度(度,关键帧 value_at)。
   rotate: number;
   /// 矩形蒙版 clip-path。
@@ -238,10 +217,10 @@ type Grip =
   | { kind: "move"; startX: number; startY: number; orig: FxRect }
   | { kind: "resize"; corner: string; startX: number; startY: number; orig: FxRect }
   /// 旋转手柄:中心(client)与起始角。
-  | { kind: "rotate"; cx: number; cy: number; startDeg: number; startPointer: number };
+  | { kind: "rotate"; cx: number; cy: number; angle: number; rotation: number; value: number };
 
 const HANDLES: { id: string; cursor: string; x: number; y: number }[] = [
-  { id: "rotate", cursor: "grab", x: 0.5, y: 1.35 },
+  { id: "rotate", cursor: "grab", x: 0.5, y: 0 },
   { id: "nw", cursor: "nwse-resize", x: 0, y: 0 },
   { id: "n", cursor: "ns-resize", x: 0.5, y: 0 },
   { id: "ne", cursor: "nesw-resize", x: 1, y: 0 },
@@ -289,7 +268,7 @@ function PreviewInner({
   playheadRef: livePlayheadRef,
   fps,
   playing,
-  renderMode,
+  renderMode, playSpeed=1,
   assetPreview,
   onAssetPreviewDone,
   doc,
@@ -302,11 +281,18 @@ function PreviewInner({
   variant = "canvas",
   spaceHeld = false,
 }: Props) {
+  // 工程终点是右开边界。保留时间码和剪辑坐标，只让预览停在最后一帧。
+  const totalTicks = useMemo(() => doc?.clips.reduce((m,c) => Math.max(m, c.start + c.duration), 0) ?? 0, [doc?.clips]);
+  const frameTick = playheadTicks === totalTicks && totalTicks > 0 ? totalTicks - 1 : playheadTicks;
   const isPlayer = variant === "player";
 const [url, setUrl] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   /// 层帧缓存:clipId -> url(拖拽/播放时持续刷新)。
-  const [layerUrls, setLayerUrls] = useState<Record<string, string>>({});
+  const [displayed, setDisplayed] = useState<{
+    urls: Record<string, string>;
+    missing: Set<string>;
+    anchors: Record<string, number | undefined>;
+  }>({ urls: {}, anchors: {}, missing: new Set() });
   /// RVM 抠像预览 mask:clipId -> alpha 帧灰度图 url。
   const [maskUrls, setMaskUrls] = useState<Record<string, string>>({});
   /// 变换框实时 rect(拖拽中,松手提交)。ref 镜像:pointerup 闭包读最新值。
@@ -346,15 +332,8 @@ const [url, setUrl] = useState<string | null>(null);
   const latest = useRef({ t: playheadTicks, playing, mode: renderMode, asset: assetPreview });
   latest.current = { t: playheadTicks, playing, mode: renderMode, asset: assetPreview };
   const lastPath = useRef<string | null>(null);
-  const doneRef = useRef(onAssetPreviewDone);
-  doneRef.current = onAssetPreviewDone;
   const gripRef = useRef<Grip | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
-
-  // 稳定回调:素材预览完成通知(父组件用 useCallback 包装)
-  const handleAssetDone = useCallback(() => {
-    doneRef.current?.();
-  }, []);
 
   // C10:有时间轴文档即走合成舞台(黑场/纯音频时刻也渲染贴纸/文字/字幕,
   // 与导出行为一致;素材直读除外)
@@ -406,7 +385,9 @@ const [url, setUrl] = useState<string | null>(null);
       const oh = el.offsetHeight;
       const resized = hostOuterRef.current !== null && (hostOuterRef.current.w !== ow || hostOuterRef.current.h !== oh);
       hostOuterRef.current = { w: ow, h: oh };
-      const s = Math.min(cw / compW, ch / compH);
+      // 精剪画布四周留出缩放手柄的位置。成片播放器始终按最大尺寸内接。
+      const inset = isPlayer ? 0 : 8;
+      const s = Math.min(Math.max(1, cw - 2 * inset) / compW, Math.max(1, ch - 2 * inset) / compH);
       // 保留浮点尺寸:双向独立取整会破坏宽高比(误差可达 1/h,矮面板下
       // 16:9 断言翻车);DOM 舞台接受亚像素尺寸
       setFramePx({ w: compW * s, h: compH * s });
@@ -418,7 +399,7 @@ const [url, setUrl] = useState<string | null>(null);
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [compW, compH, resetStageZoom, hostNode]);
+  }, [compW, compH, resetStageZoom, hostNode, isPlayer]);
 
   /// 预览画布缩放(滚轮;1 = 适应面板)。层坐标全部归一化(百分比 +
   /// getBoundingClientRect 比例),CSS scale 对交互/命中完全透明。
@@ -432,7 +413,7 @@ const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     stageZoomRef.current = 1;
     setStageZoom(1);
-  }, [compW, compH]);
+  }, [compW, compH, isPlayer]);
   /// 滚轮缩放(非被动监听,拦截默认滚动;缩放即滚动语义的替代)。
   useEffect(() => {
     const host = frameHostRef.current;
@@ -456,7 +437,7 @@ const [url, setUrl] = useState<string | null>(null);
     };
     host.addEventListener("wheel", onWheel, { passive: false });
     return () => host.removeEventListener("wheel", onWheel);
-  }, [hostNode]);
+  }, [hostNode, isPlayer]);
   /// 缩放生效后按锚点精确补偿滚动位置(布局更新后、绘制前)。
   /// 以 DOM 已生效缩放(appliedZoom)为基准求内容点坐标 —— 快速滚轮下
   /// React 批处理会合并多档缩放,事件时的 prev 不可靠。
@@ -486,6 +467,8 @@ const [url, setUrl] = useState<string | null>(null);
     host.scrollTop = (hostSize.h + framePx.h) / 2;
   }, [framePx, hostSize, stageZoom, hostNode]);
 
+  const mainId = useMemo(() => doc ? mainTrack(doc)?.id : undefined, [doc]);
+
   /// 单个片段 -> 合成层(取出帧时刻与全部视觉属性)。
   const buildLayer = useCallback(
     (c: Clip, doc: Document, t: number, forcedSecs: number | null, trans?: { kind: TransitionKind; p: number }): Layer | null => {
@@ -498,7 +481,9 @@ const [url, setUrl] = useState<string | null>(null);
       const compW = doc.width ?? 1920;
       const compH = doc.height ?? 1080;
       const native =
-        asset.width && asset.height ? nativeRect(asset.width, asset.height, compW, compH) : null;
+        asset.width && asset.height
+          ? (c.track_id === mainId ? fitRect : nativeRect)(asset.width, asset.height, compW, compH)
+          : null;
       // 文字片段无 rect 时回退默认文字框(而非旧模型小窗)
       const textNative = c.text
         ? {
@@ -508,7 +493,12 @@ const [url, setUrl] = useState<string | null>(null);
             h: Math.min(0.9, Math.max(0.02, (c.text.font_size || 64) / 1080)),
           }
         : null;
-      const { rect, rotate } = deriveRect(c, tLocalTicks, textNative ?? native);
+      let fillAnchor = c.track_id === mainId && !c.fx?.rect && !c.text ? c.fx?.fill_anchor : undefined;
+      if (fillAnchor != null && c.fx?.follow_path?.length && asset.width && asset.height) {
+        fillAnchor = followAnchor(c.fx.follow_path, rawSecs, asset.width / asset.height, compW / compH);
+      }
+      const base = fillAnchor != null ? {x:0.5,y:0.5,w:1,h:1} : textNative ?? native;
+      const { rect, rotate } = deriveRect(c, tLocalTicks, base);
       // 入场/出场动画进度:in p = 已进行比例(0→1);out rem = 剩余比例(1→0)
       let animIn: Layer["animIn"];
       let animOut: Layer["animOut"];
@@ -532,7 +522,7 @@ const [url, setUrl] = useState<string | null>(null);
         clipId: c.id,
         path: asset.path,
         assetId: c.asset.asset_id,
-        secs: Math.max(0, Math.min(rawSecs, asset.duration_secs - 0.05)),
+        secs: Math.max(0, Math.min(rawSecs, asset.duration_secs - 1 / (asset.fps && asset.fps > 0 ? asset.fps : tps))),
         /// 块内已播放比例(卡拉OK逐字变色用;文字块 speed=0 定格)。
         blockProgress: c.duration > 0 ? Math.min(1, Math.max(0, tLocalTicks / c.duration)) : 0,
         rect,
@@ -544,18 +534,18 @@ const [url, setUrl] = useState<string | null>(null);
         fxSig,
         mattingDir: c.fx?.alpha_matting?.dir ?? null,
         stretch: !!c.fx?.rect?.stretch,
+        fillAnchor,
         animIn,
         animOut,
         opacity: valueAt(c.fx?.opacity?.keyframes, tLocalTicks) ?? 1,
         blend: c.fx?.blend_mode ? BLEND_CSS[c.fx.blend_mode] : undefined,
-        filter: gradeFilter(c.fx?.grade),
         rotate,
         clipPath: maskClip(c.fx?.mask),
         fade: 1,
         trans,
       };
     },
-    []
+    [mainId]
   );
 
   /// 当前时刻的可见层(自下而上 = DOM 顺序,后画遮前画)。
@@ -614,8 +604,45 @@ const [url, setUrl] = useState<string | null>(null);
     },
     [doc, buildLayer]
   );
-  const layers: Layer[] = useMemo(() => computeLayers(playheadTicks), [computeLayers, playheadTicks]);
-
+  // 低频全局时间码之外，画布按实时播放头计算转场、字幕和片段边界。
+  const [stageTick,setStageTick]=useState(frameTick);
+  const [visible,setVisible]=useState(false);
+  useEffect(()=>{
+    const host=rootRef.current;
+    if(!host)return;
+    const update=()=>setVisible(host.getBoundingClientRect().width>0);
+    const observer=new ResizeObserver(update);
+    observer.observe(host);
+    update();
+    return ()=>observer.disconnect();
+  },[assetPreview]);
+  useEffect(()=>{
+    if(!visible||!playing||!livePlayheadRef)return;
+    let id=0;
+    const sync=()=>{
+      setStageTick(Math.max(0,Math.min(totalTicks-1,livePlayheadRef.current)));
+      id=requestAnimationFrame(sync);
+    };
+    sync();return ()=>cancelAnimationFrame(id);
+  },[visible,playing,livePlayheadRef,totalTicks]);
+  const paintTick=playing&&livePlayheadRef&&visible?stageTick:frameTick;
+  const layers: Layer[] = useMemo(() => computeLayers(paintTick), [computeLayers, paintTick]);
+  const [unsupported,setUnsupported]=useState<Set<string>>(()=>new Set());
+  // 普通恒速镜头优先使用 WebView 的持续解码。暂停、滤镜、变速曲线仍取精确合成帧。
+  const continuous=useMemo(()=>{
+    const ids=new Set<string>();
+    if(!doc||renderMode!=="realtime"||!visible||!playing||playSpeed!==1||assetPreview)return ids;
+    for(const c of doc.clips){
+      const fx=c.fx,g=fx?.grade;
+      if(c.text||c.lane==="Audio"||c.speed!==1||fx?.speed?.keyframes.length||fx?.alpha_matting||fx?.lut?.path||
+        fx?.chroma_key?.similarity||fx?.follow_path?.length||
+        (g&&(g.brightness||g.temperature||g.saturation!==1||g.contrast!==1))||
+        doc.transitions?.some(t=>t.left_clip_id===c.id||t.right_clip_id===c.id))continue;
+      const path=doc.assets.find(a=>a.id===c.asset.asset_id)?.path;
+      if(path&&!unsupported.has(path)&&/\.(mov|m4v|mp4|webm|mkv)$/i.test(path))ids.add(c.id);
+    }
+    return ids;
+  },[doc,renderMode,visible,playing,playSpeed,assetPreview,unsupported]);
   /// 播放头所在层(选中层显示变换框)。
   /// 唯一选中才显示变换框/参与 rect 提交。
   const selId = selectedClipIds.length === 1 ? selectedClipIds[0] : null;
@@ -624,11 +651,11 @@ const [url, setUrl] = useState<string | null>(null);
 
   // 层帧拉取:每层独立 preview_asset_frame(有缓存,ffmpeg 秒级)。节流复用旧循环思想。
   /// 层帧拉取管线(播放流畅度关键路径):
-  /// - 20Hz 秒桶为缓存键;播放中刷新粒度降到 10Hz(需求减半,缓存键仍 20Hz 对齐)
+  /// - 播放按工程帧率采样，暂停时逐帧取样，两者都按素材毫秒缓存。
   /// - 各层并行取帧(此前串行,多层延迟成倍)
   /// - generation 过期丢弃:新请求到达后旧结果不再 setState,也不阻塞新帧
   /// - 播放中每层预取前方 3 桶填缓存,当前帧几乎总命中 → 消除冻结感
-  const bucketRate = playing ? 10 : 20;
+  const bucketRate = playing ? Math.max(1,Math.min(60,fps)) : 20;
   /// playing/bucketRate 经 ref 读(泵 effect 依赖稳定,播放/暂停切换不再重建 →
   /// 在途帧不被 cleanup 的 generation 自增杀掉;scrub 中丢帧 bug 同根源)
   const playStateRef = useRef({ playing, bucketRate });
@@ -642,9 +669,9 @@ const [url, setUrl] = useState<string | null>(null);
       next: Record<string, string>,
       masks: Record<string, string>
     ) => {
-      if (l.path.startsWith("text://")) return; // 文字片段无源帧
+      if (continuous.has(l.clipId)||l.path.startsWith("text://")) return; // 文字片段无源帧
       const secs = l.secs;
-      const bucket = Math.round(secs * 20);
+      const bucket = Math.round(secs * 1000);
       const key = `${l.path}|${l.fxSig}`;
       const hit = cachedFrame(key, bucket);
       if (hit) {
@@ -687,36 +714,39 @@ const [url, setUrl] = useState<string | null>(null);
         masks[l.clipId] = frameUrl(`${l.mattingDir}/rvm_${String(frameNo).padStart(5, "0")}.png`);
       }
     };
-    const doFetch = async (ls: Layer[]) => {
+    const doFetch = async (ls: Layer[], tick:number) => {
       const t0 = performance.now();
       const next: Record<string, string> = {};
       const masks: Record<string, string> = {};
       await Promise.all(ls.map((l) => fetchOne(l, next, masks)));
       if (fetchGenRef.current !== gen) return;
+      const now=livePlayheadRef?.current??latest.current.t;
+      if(now!==tick && (!playStateRef.current.playing || Math.abs(tick-now)>Math.max(2,playStateRef.current.bucketRate/5))){
+        lastKey=""; perfMarkDropped(); return;
+      }
       perfMarkLatency(performance.now() - t0);
       perfMarkShown();
-      setLayerUrls(next);
+      // 播放期逐帧对齐构图与已解码画面，避免沿用低频时间码的位置。
+      setDisplayed({
+        urls: next,
+        anchors: Object.fromEntries(ls.map(l => [l.clipId, l.fillAnchor])),
+        missing: new Set(ls.filter(l => !l.text && !next[l.clipId]).map(l => l.clipId)),
+      });
       setMaskUrls(masks);
-      // 播放预取:前方 3 桶提前解码入缓存(fire-and-forget;缓存写入永不过期)
-      if (playStateRef.current.playing) {
-        const step = 1 / playStateRef.current.bucketRate;
-        for (const l of ls) {
-          if (l.path.startsWith("text://")) continue;
-          for (let i = 1; i <= 3; i++) {
-            const ahead = l.secs + step * i;
-            const bucket = Math.round(ahead * 20);
-            if (cachedFrame(`${l.path}|${l.fxSig}`, bucket)) continue;
-            perfMarkFetch();
-            void invoke<SeekResp>("preview_asset_frame", { path: l.path, secs: ahead, fx: l.fx, assetId: l.assetId })
-              .then((r: SeekResp) => {
-                if (r.jpeg_path) {
-                  const url = frameUrl(r.jpeg_path);
-                  putFrame(`${l.path}|${l.fxSig}`, bucket, url);
-                  const img = new Image(); // 解码预热:上屏即显,不等解码
-                  img.src = url;
-                }
-              })
-              .catch(() => {});
+      // 未来帧按时间轴换算，跨切点、变速和定格都沿用正常取帧路径。
+      // 对预取设置全局并发上限，拖动和当前帧优先。
+      if(playStateRef.current.playing){
+        for(let i=1;i<=3&&tick+i<totalTicks;i++){
+          for(const layer of computeLayers(tick+i)){
+            if(continuous.has(layer.clipId))continue;
+            if(sharedFrameFetches.size>=3)return;
+            const key=layer.path+"|"+layer.fxSig;
+            const bucket=Math.round(layer.secs*1000);
+            if(cachedFrame(key,bucket)||sharedFrameFetches.has(key+"|"+bucket))continue;
+            const urls:Record<string,string>={};
+            void fetchOne(layer,urls,{}).then(()=>{
+              if(urls[layer.clipId])new Image().src=urls[layer.clipId];
+            });
           }
         }
       }
@@ -737,18 +767,18 @@ const [url, setUrl] = useState<string | null>(null);
       }
       const liveT = livePlayheadRef ? livePlayheadRef.current : latest.current.t;
       latest.current.t = liveT;
-      const live = computeLayers(liveT);
-      const key = live.map((l) => `${l.clipId}:${Math.round(l.secs * playStateRef.current.bucketRate)}`).join("|");
+      const live = computeLayers(liveT === totalTicks && totalTicks > 0 ? totalTicks - 1 : liveT);
+      const key = live.filter(l=>!continuous.has(l.clipId)).map((l) => `${l.clipId}:${Math.round(l.secs * 1000)}`).join("|");
       if (key !== lastKey && inFlight) perfMarkDropped(); // 播放头进了新桶但取帧没跟上
       if (key !== lastKey && !inFlight) {
         lastKey = key;
         inFlight = true;
-        void doFetch(live).finally(() => {
+        void doFetch(live,liveT).finally(() => {
           inFlight = false;
         });
       }
       const wait = playStateRef.current.playing
-        ? Math.round(1000 / playStateRef.current.bucketRate)
+        ? Math.max(6,Math.floor(500 / playStateRef.current.bucketRate))
         : 50;
       timer = setTimeout(tick, wait);
     };
@@ -758,7 +788,7 @@ const [url, setUrl] = useState<string | null>(null);
       if (timer) clearTimeout(timer);
       fetchGenRef.current++;
     };
-  }, [assetPreview, computeLayers, livePlayheadRef]);
+  }, [assetPreview, computeLayers, livePlayheadRef, totalTicks,continuous]);
 
   // 单帧模式(素材预览;合成模式一律走 stage 层)
   useEffect(() => {
@@ -766,6 +796,8 @@ const [url, setUrl] = useState<string | null>(null);
       // 素材直读模式:拉单帧
       if (assetPreview) {
         let stopped = false;
+        setUrl(null);
+        setErr(null);
         (async () => {
           try {
             const r: SeekResp = await invoke("preview_asset_frame", {
@@ -780,10 +812,8 @@ const [url, setUrl] = useState<string | null>(null);
               setUrl(null);
               setErr(r.error ? String(r.error).slice(0, 160) : "无画面");
             }
-            handleAssetDone();
           } catch (e) {
             if (!stopped) setErr(String(e).slice(0, 160));
-            handleAssetDone();
           }
         })();
         return () => {
@@ -840,7 +870,7 @@ const [url, setUrl] = useState<string | null>(null);
       stopped = true;
       if (timer) clearTimeout(timer);
     };
-  }, [renderMode, assetPreview, composing, handleAssetDone]);
+  }, [renderMode, assetPreview, composing]);
 
   // 清理拖拽状态
   useEffect(() => {
@@ -1006,8 +1036,9 @@ const [url, setUrl] = useState<string | null>(null);
       const st = stageRef.current?.getBoundingClientRect();
       const cx = (st?.left ?? 0) + (activeRect.x * (st?.width ?? 0));
       const cy = (st?.top ?? 0) + (activeRect.y * (st?.height ?? 0));
-      const startDeg = (Math.atan2(e.clientY - cy, e.clientX - cx) * 180) / Math.PI + 90;
-      gripRef.current = { kind: "rotate", cx, cy, startDeg, startPointer: e.clientX };
+      const angle = Math.atan2(e.clientY - cy, e.clientX - cx);
+      const rotation = selected.rotate ?? 0;
+      gripRef.current = { kind: "rotate", cx, cy, angle, rotation, value: rotation };
       setLiveRotate(selected.rotate || 0);
       return;
     }
@@ -1023,9 +1054,12 @@ const [url, setUrl] = useState<string | null>(null);
     if (!g) return;
     // 旋转手柄:角度 = 指针相对中心的角度;Shift = 15° 吸附
     if (g.kind === "rotate") {
-      const deg = (Math.atan2(e.clientY - g.cy, e.clientX - g.cx) * 180) / Math.PI + 90;
-      const snapped = e.shiftKey ? Math.round(deg / 15) * 15 : deg;
-      setLiveRotate(Math.round(snapped * 10) / 10);
+      const angle = Math.atan2(e.clientY - g.cy, e.clientX - g.cx);
+      const delta = angle - g.angle;
+      g.rotation += Math.atan2(Math.sin(delta), Math.cos(delta)) * 180 / Math.PI;
+      g.angle = angle;
+      g.value = e.shiftKey ? Math.round(g.rotation / 15) * 15 : Math.round(g.rotation * 10) / 10;
+      setLiveRotate(g.value);
       return;
     }
     const { dx, dy } = normDelta(e);
@@ -1129,7 +1163,7 @@ const [url, setUrl] = useState<string | null>(null);
     setGuides(null);
     // 旋转提交:静态单帧关键帧(t=0 全程生效)
     if (g?.kind === "rotate" && selected && onSetRotate) {
-      const deg = liveRotate ?? selected.rotate ?? 0;
+      const deg = g.value;
       setLiveRotate(null);
       if (Math.abs(deg - (selected.rotate ?? 0)) > 0.05) onSetRotate(selected.clipId, Math.round(deg * 10) / 10);
       return;
@@ -1151,13 +1185,13 @@ const [url, setUrl] = useState<string | null>(null);
     updateLive(null);
   }
 
-  const showTransform = editMode && composing && !!selected && !!onSetRect;
+  const showTransform = !isPlayer && !playing && editMode && composing && !!selected && !!onSetRect;
 
   /// 播放条:总时长(内容末尾)与 seek。
-  const totalTicks = doc ? doc.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0) : 0;
   const seekFromBar = (clientX: number, bar: HTMLElement) => {
     if (!onSeek || totalTicks <= 0) return;
-    const r = bar.getBoundingClientRect();
+    const r = (bar.querySelector(".player-bar-track") ?? bar).getBoundingClientRect();
+    if (!r.width) return;
     const ratio = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
     onSeek(Math.round(ratio * totalTicks));
   };
@@ -1177,12 +1211,12 @@ const [url, setUrl] = useState<string | null>(null);
         justifyContent: "center",
         position: "relative",
         overflow: "hidden",
-        cursor: spaceHeld ? "grab" : undefined,
+        cursor: !isPlayer && spaceHeld ? "grab" : undefined,
       }}
       data-preview-stage-root={variant}
       onMouseDown={(e) => {
         // 按住空格(手型):预览面板任意处按下拖拽 = 平移画布视口
-        if (!spaceHeld || e.button !== 0) return;
+        if (isPlayer || !spaceHeld || e.button !== 0) return;
         const host = frameHostRef.current;
         if (!host) return;
         panRef.current = { x: e.clientX, y: e.clientY, sl: host.scrollLeft, st: host.scrollTop };
@@ -1246,12 +1280,12 @@ const [url, setUrl] = useState<string | null>(null);
           src={url}
           alt="preview"
           decoding="async"
-          style={{ maxWidth: "100%", maxHeight: "100%", width: "auto", height: "auto" }}
+          style={{ width: "100%", height: "100%", objectFit: "contain" }}
         />
       )}
       {!composing && !url && (
         <span style={{ fontSize: 12, padding: "0 24px", textAlign: "center", wordBreak: "break-all" }}>
-          {err ?? "黑场(该位置无视频片段)"}
+          {err ?? (assetPreview ? "正在读取素材…" : "黑场(该位置无视频片段)")}
         </span>
       )}
 
@@ -1265,7 +1299,7 @@ const [url, setUrl] = useState<string | null>(null);
         /// 自行夹取:pad=V 布局下滚动范围两端恰好是"画布边缘贴窗口边缘"
         /// (sl=0 ↔ 左缘贴窗口右缘;sl_max ↔ 右缘贴窗口左缘),浏览器
         /// 对 scroll 的物理钳制天然等于合法范围。
-        const panAvailable = !!framePx && (Math.abs(zw - hostSize.w) > 0.5 || Math.abs(zh - hostSize.h) > 0.5);
+        const panAvailable = !isPlayer && !!framePx && (Math.abs(zw - hostSize.w) > 0.5 || Math.abs(zh - hostSize.h) > 0.5);
         return (
         <div
           ref={(el) => {
@@ -1278,7 +1312,7 @@ const [url, setUrl] = useState<string | null>(null);
             width: "100%",
             height: "100%",
             flexShrink: 0,
-            overflow: "auto",
+            overflow: isPlayer ? "hidden" : "auto",
             cursor: panning ? "grabbing" : undefined,
             // 关闭 Chromium scroll anchoring:层 DOM 挂载/替换会触发锚定重置,
             // 把程序设置好的 scroll 位置(居中/缩放锚点)拉回 0
@@ -1354,7 +1388,7 @@ const [url, setUrl] = useState<string | null>(null);
               // 画布形态不裁剪(元素可延伸,边界框提示边界);
               // player 形态裁剪(显示的即导出输出画面,黑底)
               overflow: isPlayer ? "hidden" : "visible",
-              background: isPlayer ? "#000" : "var(--surface)",
+              background: "#000",
               transform: framePx && stageZoom !== 1 ? `scale(${stageZoom})` : undefined,
               transformOrigin: "top left",
             }}
@@ -1380,7 +1414,7 @@ const [url, setUrl] = useState<string | null>(null);
             onPointerUp={onGripUp}
           >
           {/* 黑场提示(合成模式无视频层时) */}
-          {layers.length === 0 && (
+          {!isPlayer && layers.length === 0 && (
             <span
               style={{
                 position: "absolute",
@@ -1397,7 +1431,8 @@ const [url, setUrl] = useState<string | null>(null);
           )}
           {layers.map((l) => {
             const r = l.clipId === selId ? (liveRect ?? l.rect) : l.rect;
-            const img = layerUrls[l.clipId];
+            const img = displayed.urls[l.clipId];
+            const cropPosition = playing ? displayed.anchors[l.clipId] ?? l.fillAnchor : l.fillAnchor;
             // 入场/出场动画:Fade 乘不透明度;Slide 位移按画布像素(从画布外滑入/
             // 滑出到画布外);Zoom 缩放。与转场(trans)的效果叠加。
             let animOp = 1;
@@ -1496,6 +1531,9 @@ const [url, setUrl] = useState<string | null>(null);
                       l.text?.content
                     )}
                   </div>
+                ) : continuous.has(l.clipId) ? (
+                  <PlaybackVideo key={l.path} layer={l} poster={img}
+                    fail={()=>setUnsupported(prev=>new Set([...prev,l.path]))}/>
                 ) : img ? (
                   <img
                     src={img}
@@ -1507,9 +1545,9 @@ const [url, setUrl] = useState<string | null>(null);
                       height: "100%",
                       // stretch(全屏平铺)= 强行填满层框不保比例,与导出 scale=w:h 一致;
                       // 其余 = 层框内等比 contain,与导出 decrease+pad 一致
-                      objectFit: l.stretch ? "fill" : "contain",
+                      objectFit: l.stretch ? "fill" : l.fillAnchor != null ? "cover" : "contain",
+                      objectPosition: cropPosition != null ? `${100*cropPosition}% ${100*cropPosition}%` : undefined,
                       pointerEvents: "none",
-                      filter: l.filter,
                       // RVM 抠像预览近似:alpha 序列灰度帧作 luminance mask
                       ...(l.mattingDir && maskUrls[l.clipId]
                         ? {
@@ -1535,7 +1573,7 @@ const [url, setUrl] = useState<string | null>(null);
                       color: "var(--text-dim)",
                     }}
                   >
-                    载入中
+                    {displayed.missing.has(l.clipId) ? "无法读取画面，请检查素材" : "载入中"}
                   </div>
                 )}
               </div>
@@ -1544,7 +1582,7 @@ const [url, setUrl] = useState<string | null>(null);
 
           {/* 贴纸(图片叠层,与导出 overlay 语义对齐:中心定位/宽度比例) */}
           {(doc?.image_overlays ?? [])
-            .filter((o) => playheadTicks >= o.start && playheadTicks < o.end)
+            .filter((o) => paintTick >= o.start && paintTick < o.end)
             .map((o) => {
               const live = stickerDrag?.id === o.id ? stickerDrag : null;
               return (
@@ -1608,11 +1646,7 @@ const [url, setUrl] = useState<string | null>(null);
 
           {/* 字幕(与导出 drawtext 位置/样式对齐) */}
           {(doc?.subtitles?.cues ?? [])
-            .filter((cue) => {
-              const tpsL = doc!.timebase.num / doc!.timebase.den;
-              const s = playheadTicks / tpsL;
-              return s >= cue.start / tpsL && s < cue.end / tpsL;
-            })
+            .filter((cue) => paintTick >= cue.start && paintTick < cue.end)
             .map((cue, i) => {
               const st = doc!.subtitles!.style;
               return (
@@ -1621,10 +1655,10 @@ const [url, setUrl] = useState<string | null>(null);
                   style={{
                     position: "absolute",
                     left: "50%",
-                    bottom: ((st.pos_y ?? 90) / 100) * (framePx?.h ?? 1080) * 0.5,
+                    bottom: `${100 - (st.pos_y ?? 90)}%`,
                     transform: "translateX(-50%)",
                     color: st.color,
-                    fontSize: Math.max(10, (st.font_size * (framePx?.h ?? 1080)) / 1080),
+                    fontSize: Math.max(10, (st.font_size * (framePx?.h ?? 1080)) / (doc?.height || 1080)),
                     fontWeight: st.bold ? 700 : 500,
                     WebkitTextStroke: st.outline ? `1px ${st.outline}` : undefined,
                     whiteSpace: "pre",
@@ -1639,7 +1673,7 @@ const [url, setUrl] = useState<string | null>(null);
 
           {/* 变换框 + 手柄(移动/缩放/旋转;编辑开关门控) */}
           {showTransform && activeRect && (
-            <div style={{ ...stageRectStyle(activeRect), border: "1px solid var(--accent)", pointerEvents: "none" }}>
+            <div data-transform-clip={selected?.clipId} style={{ ...stageRectStyle(activeRect), overflow: "visible", zIndex: 5, border: "1px solid var(--accent)", pointerEvents: "none" }}>
               {/* 中心拖动区(移动):先渲染垫底,手柄在其上层。
                   此前 inset:14 让小块(宽/高<28px)完全没有可点区,无法拖拽 */}
               <div
@@ -1659,31 +1693,21 @@ const [url, setUrl] = useState<string | null>(null);
                 h.id === "rotate" ? (
                   <div
                     key={h.id}
-                    style={{
-                      position: "absolute",
-                      left: `${h.x * 100}%`,
-                      top: `calc(${h.y * 100}% + 14px)`,
-                      width: 16,
-                      height: 16,
-                      marginLeft: -8,
-                      marginTop: -8,
-                      borderRadius: "50%",
-                      background: "var(--accent)",
-                      border: "2px solid #fff",
-                      cursor: "grab",
-                      pointerEvents: "auto",
-                      boxShadow: "0 1px 4px rgba(0,0,0,0.5)",
-                    }}
+                    className="preview-rotate-grip"
+                    style={{ top: activeRect.h * (framePx?.h ?? 0) > 80 ? 12 : activeRect.y > 0.5 ? -36 : "calc(100% + 12px)" }}
                     title="拖拽旋转(Shift = 15° 吸附)"
                     onPointerDown={(e) => onGripDown(e, "rotate")}
                     onPointerMove={(e) => {
                       if (gripRef.current?.kind === "rotate") onGripMove(e);
                     }}
                     onPointerUp={onGripUp}
-                  />
+                  >
+                    <ArrowClockwise size={14} weight="bold" />
+                  </div>
                 ) : (
                   <div
                     key={h.id}
+                    className="preview-resize-grip"
                     style={{
                       position: "absolute",
                       left: `calc(${h.x * 100}% - 5px)`,
@@ -1742,12 +1766,12 @@ const [url, setUrl] = useState<string | null>(null);
           )}
 
           {/* 画布边界框:1px 高亮描边(仅画布形态;player 显示的是输出画面) */}
-          {framePx && !isPlayer && (
+          {framePx && !isPlayer && !playing && (
             <div
               style={{
                 position: "absolute",
                 inset: 0,
-                border: "1px solid var(--primary)",
+                border: "1px solid var(--border-strong)",
                 pointerEvents: "none",
                 zIndex: 30,
               }}
@@ -1760,20 +1784,11 @@ const [url, setUrl] = useState<string | null>(null);
         );
       })()}
 
-      {/* 状态角标:素材预览提示(合成模式的时间/引擎信息不再重复展示) */}
       {assetPreview && (
-        <span
-          style={{
-            position: "absolute",
-            right: 8,
-            bottom: 4,
-            fontSize: 11,
-            color: "#666",
-            pointerEvents: "none",
-          }}
-        >
-          素材预览
-        </span>
+        <div className="source-preview-bar">
+          <span>素材预览</span>
+          <button className="btn sm" onClick={onAssetPreviewDone}>返回时间轴</button>
+        </div>
       )}
 
     </div>

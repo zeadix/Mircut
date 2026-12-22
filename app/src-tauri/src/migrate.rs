@@ -37,7 +37,7 @@ fn migrate_text_overlays(doc: &mut Document) {
             });
         }
         // 位置/字号 → fx.rect(x/y 中心;字号以 rect.h 相对画布高表达,1080p 基准)
-        let tps = (doc.timebase.num / doc.timebase.den.max(1)) as f64;
+        let tps = doc.timebase.fps();
         let font_h = (o.font_size as f64 / 1080.0).clamp(0.02, 0.9);
         let mut fx = veditor_core::ClipFx {
             rect: Some(veditor_core::FxRect {

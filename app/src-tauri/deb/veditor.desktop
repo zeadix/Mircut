@@ -1,9 +1,10 @@
 [Desktop Entry]
 Name=MirCut 镜刻
 Comment=开源剪映式视频编辑器
-Exec=MirCut
+Exec=veditor-app
 Terminal=false
 Type=Application
-Icon=MirCut
-Categories=AudioVideo;Video;Editing;
+Icon=veditor-app
+StartupWMClass=Veditor-app
+Categories=AudioVideo;Video;AudioVideoEditing;
 MimeType=video/mp4;video/quicktime;video/x-matroska;video/webm;

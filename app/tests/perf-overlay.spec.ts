@@ -24,6 +24,7 @@ test("性能覆盖层:?perf=1 显示,播放时画面更新率非零", async ({ p
   // 覆盖层 2s 轮询刷新;播放中秒桶逐帧提交 → 画面更新率应远大于 0
   await expect(overlay).toContainText(/[1-9][\d.]* 帧\/s/, { timeout: 10000 });
   await expect(overlay).toContainText(/取帧 \d+ms/);
+  await page.getByTitle("画布与播放设置").click();
   await page.locator("button[title='停止(回到第一帧)']").click();
 });
 

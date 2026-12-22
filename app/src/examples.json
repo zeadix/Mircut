@@ -1,0 +1,25 @@
+[
+  {
+    "id": "travel",
+    "name": "沿海旅行 Vlog",
+    "lesson": "调整镜头顺序与时长",
+    "shots": [1, 2, 0, 3],
+    "seconds": 3
+  },
+  {
+    "id": "captions",
+    "name": "车窗边的日记",
+    "lesson": "修改字幕与配音",
+    "shots": [2, 0, 3],
+    "seconds": 3,
+    "captions": ["靠窗的位置，留给相机。", "风把夏天吹进了镜头。", "到灯塔时，刚好赶上日落。"]
+  },
+  {
+    "id": "beat",
+    "name": "八秒追光",
+    "lesson": "跟着音乐卡点",
+    "shots": [0, 1, 2, 3, 1, 0, 2, 3],
+    "seconds": 1,
+    "music": true
+  }
+]

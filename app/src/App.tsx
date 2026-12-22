@@ -3,12 +3,26 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import * as api from "./api";
 import type { Document, FxRect } from "./types";
+import StudioWorkspace, { ExpandPreview, StudioTools, workspaceTitles } from "./StudioWorkspace";
+import { usePreviewDocument } from "./VisualAdjustments";
+import { restoreStudioLayout, saveStudioLayout, studioDefaults, type StudioLayout } from "./studioLayout";
+import { ArrowCircleUp, ArrowsClockwise, DotsThree, CheckCircle, FloppyDisk, WarningCircle, UploadSimple } from "@phosphor-icons/react";
+import AssistantPanel from "./AssistantPanel";
+import StoryHome from "./StoryHome";
+import LaunchHome, { projectName, type Example, type QuickTool } from "./LaunchHome";
+import StoryCaptions from "./StoryCaptions";
+import DubbingDialog from "./DubbingDialog";
+import mediaExtensions from "./mediaExtensions.json";
+import AgentReview, { type AgentView } from "./AgentReview";
+import FramingDialog from "./FramingDialog";
+import { mainShots, plan, requiresPrecision } from "./story";
+import { Sparkle, Crop, ArrowUUpLeft, ArrowUUpRight } from "@phosphor-icons/react";
 import Timeline from "./Timeline";
 import Preview, { fitRect, nativeRect, rectsEq } from "./Preview";
 import Scopes from "./Scopes";
 import ExportDialog from "./ExportDialog";
 import AudioBus from "./AudioBus";
-import { FilmSlate, Export, Crosshair, FrameCorners, GearSix, Magnet, ChartLine, Play, Pause, Stop } from "@phosphor-icons/react";
+import { Crosshair, FrameCorners, GearSix, Magnet, ChartLine, CaretLineLeft, CaretLineRight, Play, Pause, Stop } from "@phosphor-icons/react";
 import TimecodeScrub from "./TimecodeScrub";
 import {
   Layout,
@@ -21,8 +35,8 @@ import {
   Rect,
 } from "flexlayout-react";
 import "flexlayout-react/style/dark.css";
-import { useEditor } from "./store";
-import { loadLayoutPresets, saveLayoutPresets, applyLayoutPresetByName, activeLayoutName } from "./layouts";
+import { normalizeDoc, useEditor } from "./store";
+import { loadLayoutPresets, saveLayoutPresets, setActiveLayoutName, activeLayoutName, type LayoutPreset } from "./layouts";
 import LayoutsModal from "./LayoutsModal";
 import { toggleTheme, THEME_NAMES, applyTheme, setGlassEffect, type Theme as ThemeName } from "./theme";
 import { t } from "./i18n";
@@ -39,17 +53,14 @@ import ResPresetSelect from "./ResPreset";
 import PopupSelect from "./PopupSelect";
 import ErrorBoundary from "./ErrorBoundary";
 import MenuBar, { type MenuItem } from "./MenuBar";
-import { ConfigProvider, Button as AntdButton, Tag, Modal as AntdModal, Progress } from "antd";
+import { ConfigProvider, Button as AntdButton, Modal as AntdModal } from "antd";
 import zhCN from "antd/locale/zh_CN";
 import enUS from "antd/locale/en_US";
 import { buildAntdTheme } from "./ui/antdTheme";
-import type { UpdateResult } from "./api";
+import { useSoftwareUpdate } from "./SoftwareUpdate";
 import { APP_VERSION } from "./version";
 import { listen } from "@tauri-apps/api/event";
 import { useAppSettings, DEFAULT_SHORTCUTS, normalizeCombo, isShortcutCapturing } from "./settings";
-import ClickSpark from "./bits/ClickSpark";
-import SplitText from "./bits/SplitText";
-import AnimatedContent from "./bits/AnimatedContent";
 import { PanelContext, usePanel } from "./PanelContext";
 
 /// 时间码显示:mm:ss.ff。
@@ -71,12 +82,21 @@ function parseTimecode(s: string): number {
 // 面板经 Portal 挂载,props 闭包会陈旧 —— 状态/回调一律经 PanelContext 读取;
 // 这里只做 usePanel() -> 实体组件 props 的转发。
 const panelComponents: Record<string, () => ReactElement> = {
+  assistant: () => {
+    const c = usePanel();
+    return <AssistantPanel key={c.projectEpoch} subtitles={() => c.reveal("subtitles")} exportStory={c.exportStory} />;
+  },
   media: () => {
     const c = usePanel();
     return (
       <div style={{ height: "100%", overflow: "hidden" }}>
         <ErrorBoundary label="媒体库">
           <MediaLibrary
+            studio={c.studio}
+            music={c.side === "music"}
+            previewPath={c.assetPreview?.path}
+            onClose={() => c.reveal("")}
+            onStatus={c.setStatus}
             doc={c.doc}
             thumbs={c.thumbs}
             waveforms={c.waveforms}
@@ -85,7 +105,10 @@ const panelComponents: Record<string, () => ReactElement> = {
             onImportFolder={c.onImportFolder}
             onDragKind={c.setDragKind}
             onDragAsset={c.setDragAssetId}
-            onAssetPreview={c.setAssetPreview}
+            onAssetPreview={(asset) => {
+              c.setPlaying(false);
+              c.setAssetPreview(asset);
+            }}
             onAddToTimeline={c.addToTimeline}
             onImportPack={c.onImportPack}
             onApplyPackItem={c.onApplyPackItem}
@@ -100,6 +123,16 @@ const panelComponents: Record<string, () => ReactElement> = {
   },
   preview: () => {
     const c = usePanel();
+    const tick = useEditor((st) => st.playhead);
+    const previewDoc = usePreviewDocument(c.doc);
+    const end = useMemo(() => (c.doc as Document | null)?.clips.reduce((n, clip) => Math.max(n, clip.start + clip.duration), 0) ?? 0, [c.doc?.clips]);
+    const seekFrame = (target: number) => {
+      c.setPlaying(false);
+      c.playheadRef.current = Math.max(0, target);
+      c.setPlayhead(c.playheadRef.current);
+    };
+    const [showTools, setShowTools] = useState(false);
+    const [loading, setLoading] = useState(false);
     /// 合成分辨率:预设下拉(含自定义)。
     const docW = c.doc?.width ?? 1920;
     const docH = c.doc?.height ?? 1080;
@@ -115,78 +148,22 @@ const panelComponents: Record<string, () => ReactElement> = {
       },
       [docW, docH]
     );
+    if (!end && !c.assetPreview) {
+      const videos = (c.doc as Document).assets.filter(a=>a.has_video&&!a.path.startsWith("text://"));
+      async function add(action:()=>Promise<void>){
+        setLoading(true);
+        try {await action()} catch(e){c.setStatus(String(e))} finally {setLoading(false)}
+      }
+      return <StoryHome recent={c.recentProjects} openProject={c.onOpenProject} openRecent={c.openProjectPath}
+        choose={()=>add(c.importShots)} reuse={()=>add(()=>c.appendShots(videos.map(a=>a.id)))}
+        count={videos.length} imported={c.doc.assets.length} busy={loading} />;
+    }
     return (
       <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "1fr auto 1fr",
-            alignItems: "center",
-            gap: 8,
-            padding: "4px 8px",
-            background: "var(--panel)",
-          }}
-        >
+        <div className="precision-view-tools" hidden={c.studio && (!showTools || c.expanded)}>
           {/* 分辨率:最左贴边 */}
           <div style={{ justifySelf: "start" }}>
           <ResPresetSelect width={docW} height={docH} onApply={applyCompSize} />
-          </div>
-          {/* 居中:倍速 + 播放控制组(三键常显,按状态置灰) */}
-          <div style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 8 }}>
-            <PopupSelect
-              testId="play-speed"
-              title={t("play.speed")}
-              value={String(Math.abs(c.playSpeed))}
-              onChange={(v) => c.setPlaySpeed(parseFloat(v))}
-              options={[0.25, 0.5, 1, 1.5, 2, 4, 8, 16].map((s) => ({ value: String(s), label: `${s}x` }))}
-            />
-            <div style={{ display: "flex" }}>
-              <button
-                className="btn"
-                style={{ borderRadius: "var(--radius-ctl) 0 0 var(--radius-ctl)" }}
-                disabled={c.playing}
-                onClick={() => c.setPlaying(true)}
-                title="播放(空格)"
-              >
-                <Play size={14} weight="fill" />
-              </button>
-              <button
-                className="btn"
-                style={{ borderRadius: 0, borderLeft: "none", borderRight: "none" }}
-                disabled={!c.playing}
-                onClick={() => {
-                  c.setPlayhead(c.playheadRef.current);
-                  c.setPlaying(false);
-                }}
-                title="暂停(停留当前帧,空格)"
-              >
-                <Pause size={14} weight="fill" />
-              </button>
-              <button
-                className="btn"
-                style={{ borderRadius: "0 var(--radius-ctl) var(--radius-ctl) 0" }}
-                disabled={!c.playing}
-                onClick={() => {
-                  c.setPlaying(false);
-                  c.playheadRef.current = 0;
-                  c.setPlayhead(0);
-                }}
-                title="停止(回到第一帧)"
-              >
-                <Stop size={14} weight="fill" />
-              </button>
-              <TimecodeScrub
-                playhead={useEditor((st) => st.playhead)}
-                tps={c.tps}
-                fps={c.fps}
-                onSeek={(t) => {
-                  c.playheadRef.current = t;
-                  c.setPlayhead(t);
-                }}
-                fmtTimecode={c.fmtTimecode}
-                parseTimecode={c.parseTimecode}
-              />
-            </div>
           </div>
           {/* 画布工具组 + 引擎:最右贴边 */}
           <div style={{ justifySelf: "end", display: "flex", alignItems: "center", gap: 8 }}>
@@ -232,18 +209,19 @@ const panelComponents: Record<string, () => ReactElement> = {
             />
           </div>
         </div>
-        <div style={{ flex: 1, minHeight: 0 }}>
+        <div className="preview-viewport" style={{ flex: 1, minHeight: 0 }}>
           <Preview
-            variant="canvas"
+            variant={c.studio && c.expanded && !c.assetPreview ? "player" : "canvas"}
             spaceHeld={c.spaceHeld}
-            playheadTicks={useEditor((st) => st.playhead)}
+            playheadTicks={tick}
             playheadRef={c.playheadRef}
             fps={c.fps}
             playing={c.playing}
+            playSpeed={c.playSpeed}
             renderMode={c.renderMode}
             assetPreview={c.assetPreview}
             onAssetPreviewDone={c.clearAssetPreview}
-            doc={c.doc}
+            doc={previewDoc}
             selectedClipIds={c.selected}
             onSetRect={c.onSetRect}
             onStickerMove={c.onStickerMove}
@@ -262,6 +240,69 @@ const panelComponents: Record<string, () => ReactElement> = {
             }}
           />
         </div>
+          {/* 标准布局在同一位置切换播放/暂停，停靠布局保留独立按钮。 */}
+          <div className="precision-transport" role="group" aria-label="逐帧播放控制">
+            {c.studio && <span className="transport-end">/ {fmtTimecode(end / c.tps)}</span>}
+            <PopupSelect
+              testId="play-speed"
+              title={t("play.speed")}
+              value={String(Math.abs(c.playSpeed))}
+              onChange={(v) => c.setPlaySpeed(parseFloat(v))}
+              options={[0.25, 0.5, 1, 1.5, 2, 4, 8, 16].map((s) => ({ value: String(s), label: `${s}x` }))}
+            />
+            <div className="precision-buttons">
+              <button className="btn icon" title="上一帧" disabled={tick <= 0 && !c.playing}
+                onClick={() => seekFrame(c.playheadRef.current - 1)}><CaretLineLeft size={15} /></button>
+              <button
+                className="btn icon"
+                hidden={c.studio && c.playing}
+                disabled={c.playing}
+                onClick={() => c.setPlaying(true)}
+                title="播放(空格)"
+              >
+                <Play size={14} weight="fill" />
+              </button>
+              <button
+                className="btn icon"
+                hidden={c.studio && !c.playing}
+                disabled={!c.playing}
+                onClick={() => {
+                  c.setPlayhead(c.playheadRef.current);
+                  c.setPlaying(false);
+                }}
+                title="暂停(停留当前帧,空格)"
+              >
+                <Pause size={14} weight="fill" />
+              </button>
+              <button
+                className="btn icon"
+                disabled={!c.playing}
+                onClick={() => {
+                  c.setPlaying(false);
+                  c.playheadRef.current = 0;
+                  c.setPlayhead(0);
+                }}
+                title="停止(回到第一帧)" hidden={c.studio && (!showTools || c.expanded)}
+              >
+                <Stop size={14} weight="fill" />
+              </button>
+              <button className="btn icon" title="下一帧" disabled={tick >= end && !c.playing}
+                onClick={() => seekFrame(Math.min(end, c.playheadRef.current + 1))}><CaretLineRight size={15} /></button>
+            </div>
+            <TimecodeScrub
+                playhead={tick}
+                tps={c.tps}
+                fps={c.fps}
+                onSeek={seekFrame}
+                fmtTimecode={c.fmtTimecode}
+                parseTimecode={c.parseTimecode}
+            />
+            {c.studio && <div className="transport-extras">
+              <button className="btn icon" hidden={c.expanded} title="画布与播放设置" aria-label="画布与播放设置" aria-expanded={showTools}
+                onClick={() => setShowTools(v => !v)}><DotsThree/></button>
+              <ExpandPreview/>
+            </div>}
+          </div>
       </div>
     );
   },
@@ -303,6 +344,7 @@ const panelComponents: Record<string, () => ReactElement> = {
             playheadRef={c.playheadRef}
             fps={c.fps}
             playing={c.playing}
+            playSpeed={c.playSpeed}
             renderMode={c.renderMode}
             assetPreview={null}
             onAssetPreviewDone={() => {}}
@@ -327,7 +369,8 @@ const panelComponents: Record<string, () => ReactElement> = {
             playheadTicks={useEditor((st) => st.playhead)}
             playing={c.playing}
             livePlayheadRef={c.playheadRef}
-            onUndoRedo={{ undo: c.onUndo, redo: c.onRedo }}
+            projectEpoch={c.projectEpoch}
+            studioTools={c.studio ? <StudioTools/> : null}
             onEditOps={{ split: c.onSplit, remove: c.onRemove }}
             onSeek={c.setPlayhead}
             onClipClick={c.onClipClick}
@@ -372,8 +415,11 @@ const panelComponents: Record<string, () => ReactElement> = {
     return (
       <div style={{ height: "100%", overflow: "hidden" }}>
         <ErrorBoundary label="属性面板">
+          {!c.studio && c.selected.length===1 && mainShots(c.doc).some(x=>x.id===c.selected[0]) && <button className="btn sm inspector-frame" onClick={()=>c.frameShot(c.selected[0])}><Crop/>调整构图</button>}
           <RightPanel
             doc={c.doc}
+            studio={c.studio}
+            thumbs={c.thumbs}
             selectedClipIds={c.selected}
             curveEditIds={c.curveEditIds}
             onCurveEditEnter={c.enterCurveEdit}
@@ -396,8 +442,9 @@ const panelComponents: Record<string, () => ReactElement> = {
     return (
       <div data-panel="subtitle" style={{ height: "100%", overflowY: "auto" }}>
         <ErrorBoundary label="字幕面板">
-          <SubtitlePanel
-            assetPaths={(c.doc?.assets ?? []).map((a: { path: string }) => a.path)}
+          <SubtitlePanel key={c.projectEpoch}
+            projectTrack={c.doc?.subtitles}
+            hasClips={!!c.doc?.clips.length}
             fps={c.fps}
             onRefresh={c.refresh}
           />
@@ -425,7 +472,14 @@ const panelComponents: Record<string, () => ReactElement> = {
     return (
       <div data-panel="sticker" style={{ height: "100%", overflowY: "auto" }}>
         <ErrorBoundary label="贴纸面板">
-          <StickerPanel doc={c.doc} onAddToTimeline={c.addToTimeline} onRefresh={c.refresh} />
+          <StickerPanel doc={c.doc} onAddToTimeline={async id => {
+            try {
+              await api.dropAsset(id, "__newlayer__", c.playheadRef.current, null);
+              await c.refresh();
+            } catch (error) {
+              c.setStatus(String(error));
+            }
+          }} onRefresh={c.refresh} />
         </ErrorBoundary>
       </div>
     );
@@ -443,7 +497,7 @@ const panelComponents: Record<string, () => ReactElement> = {
 };
 
 /// 工作面板(独立浮动窗口语义)—— 打开时加入布局后立即转浮动。
-const FLOAT_PANELS = new Set(["scopes", "markers", "subtitles", "text", "sticker", "packs"]);
+const FLOAT_PANELS = new Set(["scopes", "markers", "packs"]);
 
 /// 面板 tab json(固定 id = 面板 id:窗口菜单显隐/hiddenPanels 同步依赖它)。
 const tabJson = (id: string): IJsonTabNode => ({
@@ -455,9 +509,12 @@ const tabJson = (id: string): IJsonTabNode => ({
   enableFloatIcon: true,
 });
 
-/// 默认布局:左媒体库 | 中上预览 + 中下时间轴 | 右属性面板(比例近似原 280px 侧栏)。
+const StoryPlayer = panelComponents.player;
+
+/// 默认布局:上方素材、预览与属性，下方全宽时间轴。
 const buildDefaultLayout = (): IJsonModel => ({
   global: {
+    rootOrientationVertical: true,
     tabEnableClose: true,
     tabEnableFloatIcon: true,
     // 全部 tab 保活渲染(dockview 行为):非激活面板内容仍在 DOM,
@@ -473,17 +530,12 @@ const buildDefaultLayout = (): IJsonModel => ({
     type: "row",
     weight: 100,
     children: [
-      { type: "tabset", weight: 20, children: [tabJson("media")] },
-      {
-        // 中央列纵向分割:预览在上(占大头),时间轴在下 —— 新版设计的核心比例
-        type: "row",
-        weight: 60,
-        children: [
-          { type: "tabset", weight: 58, children: [tabJson("preview"), tabJson("player")] },
-          { type: "tabset", weight: 42, children: [tabJson("timeline")] },
-        ],
-      },
-      { type: "tabset", weight: 20, children: [tabJson("inspector")] },
+      { type: "row", weight: 61, children: [
+        { type: "tabset", weight: 21, children: [tabJson("media")] },
+        { type: "tabset", weight: 57, children: [tabJson("preview"), tabJson("player")] },
+        { type: "tabset", weight: 22, children: [tabJson("inspector")] },
+      ] },
+      { type: "tabset", weight: 39, children: [tabJson("timeline")] },
     ],
   },
 });
@@ -514,6 +566,7 @@ const firstTabsetId = (m: Model): string | null => {
 /// 窗口菜单管理的面板 id 与标题。
 const PANEL_IDS = [
   "media",
+  "assistant",
   "preview",
   "player",
   "timeline",
@@ -526,7 +579,7 @@ const PANEL_IDS = [
   "packs",
 ] as const;
 const panelTitle = (id: string): string =>
-  id === "media"
+  id === "assistant" ? "剪辑助手" : id === "media"
     ? t("menu.panelMedia")
     : id === "preview"
       ? t("menu.panelCanvas")
@@ -548,8 +601,19 @@ const panelTitle = (id: string): string =>
                     ? t("panel.stickers")
                     : t("panel.packs");
 
+function BrandMark() {
+  return <svg viewBox="0 0 40 30" aria-hidden="true"><path d="M1 28 7 2 16 10 11 25ZM39 28 33 2 24 10 29 25Z"/>
+            <path opacity=".68" d="M7 2 20 13 33 2 28 17 20 25 12 17Z"/><path d="M12 17 20 12 28 17 20 25Z"/></svg>;
+}
+
 /// 全局编辑器状态(store):doc/selected/playing/playhead/status。
-export default function App() {
+export default function App({ startInEditor = false }: { startInEditor?: boolean }) {
+  const [home, setHome] = useState(!startInEditor);
+  const [launchBusy, setLaunchBusy] = useState(false);
+  const [exampleName, setExampleName] = useState("");
+  const [voiceStep, setVoiceStep] = useState<"captions" | "dub" | null>(null);
+  const [beatMusic, setBeatMusic] = useState("");
+  const [dialogs, dialogHost] = AntdModal.useModal();
   const doc = useEditor((s) => s.doc);
   const selected = useEditor((s) => s.selected);
   /// playhead 状态不再进 App:消费方经 useEditor 选择器各自订阅(整树 5Hz 提交的根治);
@@ -565,6 +629,7 @@ export default function App() {
   const refreshStore = useEditor((s) => s.refresh);
   const beginTextEdit = useEditor((s) => s.beginTextEdit);
   const editingTextClipId = useEditor((s) => s.editingTextClipId);
+  const [assetPreview, setAssetPreview] = useState<{ path: string; secs: number } | null>(null);
   const setPlayheadStore = useEditor((s) => s.setPlayhead);
   /// 播放头真值(rAF 播放循环直写;seek 一律经下方 setPlayhead 回写)。
   const playheadRef = useRef(0);
@@ -572,6 +637,7 @@ export default function App() {
   /// (否则播放中 rAF 领先的 ref 会被 5Hz 渲染回拨,产生微顿挫)。
   const setPlayhead = useCallback(
     (t: number) => {
+      setAssetPreview(null);
       const v = Math.max(0, t);
       playheadRef.current = v;
       setPlayheadStore(v);
@@ -585,6 +651,7 @@ export default function App() {
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [projectPath, setProjectPath] = useState<string | null>(null);
   const [recentProjects, setRecentProjects] = useState<string[]>([]);
+  const [canResume, setCanResume] = useState(false);
   /// 时间码草稿(非 null = 正在编辑,否则显示当前时间)。
   const [tcDraft, setTcDraft] = useState<string | null>(null);
   /// 预览交互三开关(提升到 App:按钮在预览顶栏,舞台不再浮动)。
@@ -593,96 +660,13 @@ export default function App() {
   const [snapOn, setSnapOn] = useState(true);
   /// 预览底部进度条显示模式(show/hide/auto),顶栏按钮组用。
   const [progressMode, setProgressMode] = useState<"show" | "hide" | "auto">("auto");
-  /// 主题(仅用于触发重渲染;真值在 documentElement.dataset.theme)。
-  /// 检查更新结果(Modal 展示)。
-  const [updateInfo, setUpdateInfo] = useState<UpdateResult | null>(null);
-  const [updateChecking, setUpdateChecking] = useState(false);
-  const [updateError, setUpdateError] = useState<string | null>(null);
-  const [updateOpen, setUpdateOpen] = useState(false);
-  /// 布局方案弹窗。
   const [layoutsOpen, setLayoutsOpen] = useState(false);
-  /// 顶栏徽标:服务端存在新版本时为 true(按钮显示「有新版本」)。
-  const [updateAvailable, setUpdateAvailable] = useState(false);
-  /// 升级流程:downloading(进度条)/ done(提示运行安装包)。
-  const [updatePhase, setUpdatePhase] = useState<"idle" | "downloading" | "done">("idle");
-  const [updatePercent, setUpdatePercent] = useState(0);
-  const [updatePath, setUpdatePath] = useState("");
   const [aboutOpen, setAboutOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
 
-  /// 检查更新:openModal = 用户点按钮(弹窗展示);启动时静默检查只更新顶栏徽标。
-  const applyCheck = useCallback(async (openModal: boolean) => {
-    if (openModal) setUpdateOpen(true);
-    setUpdateChecking(true);
-    setUpdateError(null);
-    setUpdateInfo(null);
-    setUpdatePhase("idle");
-    setUpdatePercent(0);
-    try {
-      const r = await api.checkUpdate();
-      setUpdateInfo(r);
-      setUpdateAvailable(r.updateAvailable);
-    } catch (e) {
-      setUpdateError(String(e).slice(0, 160));
-    } finally {
-      setUpdateChecking(false);
-    }
-  }, []);
-
-  const checkForUpdates = useCallback(() => void applyCheck(true), [applyCheck]);
-  /// 启动静默检查一次:服务端有新版本时顶栏按钮自动变「有新版本」。
-  useEffect(() => {
-    void applyCheck(false);
-  }, [applyCheck]);
-
-  /// 升级:下载清单里的平台安装包(进度条),完成后后端自动打开所在文件夹。
-  const startUpgrade = useCallback(async () => {
-    if (!updateInfo?.downloadUrl || updatePhase === "downloading") return;
-    setUpdatePhase("downloading");
-    setUpdatePercent(0);
-    setUpdateError(null);
-    try {
-      const path = await api.downloadUpdate(updateInfo.downloadUrl);
-      setUpdatePath(path);
-      setUpdatePercent(100);
-      setUpdatePhase("done");
-    } catch (e) {
-      setUpdateError(String(e).slice(0, 160));
-      setUpdatePhase("idle");
-    }
-  }, [updateInfo, updatePhase]);
-
-  /// 下载进度事件(后端流式推送;mock 模式无事件,靠命令 resolve 兜底)。
-  useEffect(() => {
-    if (updatePhase !== "downloading") return;
-    let unlisten: (() => void) | undefined;
-    let alive = true;
-    (async () => {
-      const p = await listen<{ percent: number; done?: boolean; path?: string }>(
-        "update-download-progress",
-        (e) => {
-          if (!alive) return;
-          setUpdatePercent(Math.round(e.payload.percent ?? 0));
-          if (e.payload.done) {
-            if (e.payload.path) setUpdatePath(e.payload.path);
-            setUpdatePhase("done");
-          }
-        }
-      );
-      if (alive) unlisten = p;
-      else p();
-    })();
-    return () => {
-      alive = false;
-      unlisten?.();
-    };
-  }, [updatePhase]);
-
   /// 主题 state 与 main.tsx initTheme() 同源(data-theme 已在启动时恢复,
   /// antd ConfigProvider 需要同值,否则持久化浅色重启后 antd 组件仍是暗色白字)
-  const [theme, setTheme] = useState<ThemeName>(
-    (document.documentElement.dataset.theme as ThemeName) || "dark"
-  );
+  const theme = useAppSettings(st => st.theme);
   /// 语言(zh/en)。
   const [lang, setLangState] = useLang();
   const [renderMode, setRenderMode] = useState<"proxy" | "realtime">("proxy");
@@ -691,24 +675,110 @@ export default function App() {
 
 
 
-  const [assetPreview, setAssetPreview] = useState<{ path: string; secs: number } | null>(null);
   // 拖拽中的素材类型(缝隙建轨提示用)
   const [dragKind, setDragKind] = useState<"video" | "audio">("video");
   // 拖拽中的素材 id(时间轴块状落点轮廓用)
   const [dragAssetId, setDragAssetId] = useState<string | null>(null);
   // flexlayout:布局模型(含拖出浮动的面板) + 隐藏面板(窗口菜单可见性)
   const dockHostRef = useRef<HTMLDivElement | null>(null);
+  const [projectEpoch,setProjectEpoch]=useState(0);
+  const [framing,setFraming]=useState<string|null>(null);
+  const [saved,setSaved]=useState<string|null>(null);
+  const [snapshotFailed,setSnapshotFailed]=useState(false);
+  useEffect(()=>{
+    if(!doc)return;
+    let active=true;
+    void invoke<boolean>("snapshot_failed").then(failed=>{if(active)setSnapshotFailed(failed===true)}).catch(()=>{});
+    return ()=>{active=false};
+  },[doc]);
+  const [saveError,setSaveError]=useState(false);
+  const [restored,setRestored]=useState(false);
+  const signature=useMemo(()=>JSON.stringify(doc),[doc]);
+  const dirty=saved!==null ? signature!==saved : !!(doc?.clips.length||doc?.assets.length||doc?.subtitles?.cues.length);
+  const frameShot=useCallback((id:string)=>{
+    const clip=useEditor.getState().doc?.clips.find(c=>c.id===id);
+    if (!clip) return;
+    setPlaying(false);
+    const tick=playheadRef.current;
+    setPlayhead(tick>=clip.start && tick<clip.start+clip.duration ? tick : clip.start);
+    setFraming(id);
+  },[setPlaying,setPlayhead]);
+  const exportStory=useCallback(()=>{setPlaying(false);setExportDialog(true)},[setPlaying]);
+
   const modelRef0 = useRef<Model | null>(null);
   if (modelRef0.current === null) modelRef0.current = loadModel();
   const [model, setModel] = useState<Model>(modelRef0.current);
-  const [hiddenPanels, setHiddenPanels] = useState<string[]>(() =>
+  const [studio, setStudio] = useState(() => {
+    try {
+      const choice = localStorage.getItem("mircut-layout-kind");
+      if (choice === "studio" || choice === "dock") return choice === "studio";
+      return !JSON.parse(localStorage.getItem("veditor-dock-layout") || "null")?.layout;
+    } catch { return true; }
+  });
+  const [studioLayout, setStudioLayout] = useState(restoreStudioLayout);
+  const updateStudio = useCallback((patch: Partial<StudioLayout>) => {
+    setStudioLayout(current => ({ ...current, ...patch }));
+  }, []);
+  const [tool, setTool] = useState(() => studioLayout.collapsed ? "" : "media");
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const side = assistantOpen ? "assistant" : tool;
+  useEffect(() => {
+    saveStudioLayout({ ...studioLayout, collapsed: !tool });
+  }, [tool, studioLayout]);
+  const toggleAssistant = useCallback(() => {
+    setExpanded(false);
+    setAssetPreview(null);
+    setAssistantOpen(open => !open);
+  }, []);
+  const pinInspector = useCallback((pinned: boolean, close = false) => {
+    setAssistantOpen(false);
+    setExpanded(false);
+    updateStudio({ pinned });
+    setTool(current => pinned ? (current === "inspector" ? "media" : current) : close ? current : "inspector");
+  }, [updateStudio]);
+  const showInspector = useCallback(() => {
+    setExpanded(false);
+    setAssistantOpen(false);
+    if (!studioLayout.pinned) setTool("inspector");
+  }, [studioLayout.pinned]);
+  const [expanded, setExpanded] = useState(false);
+  const changeLayout = (next: boolean) => {
+    setStudio(next);
+    setAssistantOpen(false);
+    setExpanded(false);
+    setAssetPreview(null);
+    try { localStorage.setItem("mircut-layout-kind", next ? "studio" : "dock"); } catch { /* 私密窗口 */ }
+  };
+  const [dockHidden, setHiddenPanels] = useState<string[]>(() =>
     PANEL_IDS.filter((id) => modelRef0.current!.getNodeById(id) === undefined)
   );
 
+  const hiddenPanels = studio
+    ? PANEL_IDS.filter(id => expanded ? id !== "player" : id !== "preview" && id !== "timeline" && id !== side && !(id === "inspector" && studioLayout.pinned && !assistantOpen))
+    : dockHidden;
+  useEffect(() => {
+    if (editingTextClipId) showInspector();
+  }, [editingTextClipId, showInspector]);
   /// 按布局真实可见性重算窗口菜单勾选态(含浮动 subLayouts 中的面板)。
   const syncHiddenFromLayout = (m: Model) => {
     setHiddenPanels(PANEL_IDS.filter((id) => m.getNodeById(id) === undefined));
   };
+
+  const reveal=useCallback((id:string)=>{
+    if (studio) {
+      setExpanded(false);
+      setAssetPreview(null);
+      if (id === "preview") return;
+      setAssistantOpen(id === "assistant");
+      if (id !== "assistant" && !(id === "inspector" && studioLayout.pinned)) setTool(id);
+      return;
+    }
+    if(model.getNodeById(id)) model.doAction(Actions.selectTab(id));
+    else {
+      const anchor=model.getNodeById(id==="preview"?"player":"media")?.getParent()?.getId() ?? firstTabsetId(model) ?? model.getRootRow()!.getId();
+      model.doAction(Actions.addTab(tabJson(id),anchor,DockLocation.CENTER,-1,true));
+    }
+  },[model, studio, studioLayout.pinned]);
 
   /// 持久化 + 菜单勾选同步(onModelChange / 显隐切换共用)。
   const persistLayout = (m: Model) => {
@@ -724,7 +794,7 @@ export default function App() {
     try {
       const path = await saveDialog({
         defaultPath: "mircut-layout.velayout.json",
-        filters: [{ name: "MirCut Layout", extensions: ["velayout"] }],
+        filters: [{ name: "MirCut Layout", extensions: ["json", "velayout"] }],
       });
       if (!path) return;
       await invoke("write_text_file", {
@@ -737,11 +807,31 @@ export default function App() {
     }
   }, [model, setStatus]);
 
-  const importLayoutFromFile = useCallback(async () => {
+  // 只替换停靠树。保留工程、播放头、选区和正在使用的撤销记录。
+  const applyDockLayout = (preset: LayoutPreset) => {
+    try {
+      const json = preset.json as IJsonModel;
+      if (!Array.isArray(json?.layout?.children)) throw new Error("布局缺少面板结构");
+      const next = Model.fromJson(json);
+      setActiveLayoutName(preset.name);
+      modelRef0.current = next;
+      setModel(next);
+      persistLayout(next);
+      changeLayout(false);
+      setLayoutsOpen(false);
+      setStatus("已应用布局「" + preset.name + "」");
+      return true;
+    } catch {
+      setStatus("无法应用此布局，原布局已保留");
+      return false;
+    }
+  };
+
+  const importLayoutFromFile = async () => {
     try {
       const picked = await openDialog({
         multiple: false,
-        filters: [{ name: "MirCut Layout", extensions: ["velayout"] }],
+        filters: [{ name: "MirCut Layout", extensions: ["json", "velayout"] }],
       });
       const path = Array.isArray(picked) ? picked[0] : picked;
       if (!path) return;
@@ -751,17 +841,13 @@ export default function App() {
         setStatus("无效的布局文件");
         return;
       }
-      const presets = loadLayoutPresets();
-      const n = String(obj.name || "导入布局").slice(0, 40);
-      presets[n] = { name: n, savedAt: obj.savedAt ?? new Date().toISOString().slice(0, 10), json: obj.layout };
-      saveLayoutPresets(presets);
-      localStorage.setItem("veditor-dock-layout", JSON.stringify(obj.layout));
-      localStorage.setItem("veditor-layout-active", obj.name);
-      window.location.reload();
+      const name = String(obj.name).trim().slice(0, 40);
+      const preset = { name, savedAt: String(obj.savedAt ?? new Date().toISOString().slice(0, 10)), json: obj.layout };
+      if (name && applyDockLayout(preset)) saveLayoutPresets({ ...loadLayoutPresets(), [name]: preset });
     } catch (e) {
       setStatus(`导入失败:${String(e).slice(0, 120)}`);
     }
-  }, [setStatus, loadLayoutPresets]);
+  };
   // 稳定引用:Preview effect 依赖此回调,内联箭头函数会致其循环重建(崩溃教训)
   const clearAssetPreview = useCallback(() => setAssetPreview(null), []);
   const rafRef = useRef<number>(0);
@@ -803,6 +889,7 @@ export default function App() {
     spacePanUsedRef.current = true;
   }, []);
   /// 设置弹窗。
+  const [updatesOpen, setUpdatesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   /// 设置弹窗初始 tab(菜单直达:设置 -> 快捷键/外观;null = 记住上次)。
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey | null>(null);
@@ -847,17 +934,21 @@ export default function App() {
   // 播放循环:推进播放头(JKL 变速);超出最末片段自动停
   useEffect(() => {
     if (!playing || !doc) return;
+    setAssetPreview(null);
     lastTsRef.current = performance.now();
     let acc = 0;
+    let remainder = 0;
     // 末尾自动暂停(原独立 effect 依赖 5Hz playhead 状态 → App 全树提交;移入泵内零渲染)
     const endTick = doc.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0);
+    if (playSpeed > 0 && endTick > 0 && playheadRef.current >= endTick) setPlayhead(0);
     const step = (ts: number) => {
       const dt = (ts - lastTsRef.current) / 1000;
       lastTsRef.current = ts;
-      playheadRef.current = Math.max(
-        0,
-        playheadRef.current + Math.round(dt * fps * playSpeed)
-      );
+      // 保留不足一帧的进度，避免高刷屏和慢速播放停在原帧。
+      remainder += dt * fps * playSpeed;
+      const frames = Math.trunc(remainder);
+      remainder -= frames;
+      playheadRef.current = Math.max(0, playheadRef.current + frames);
       if (endTick > 0 && playheadRef.current >= endTick) {
         setPlaying(false);
         setPlaySpeed(1);
@@ -878,11 +969,58 @@ export default function App() {
 
 
 
-  /// 统一 refresh:store 节流版本(归一化在 store 内完成)。
+  /// refresh 等待在途的工程更新及归一化。
   const refresh = refreshStore;
+  const [agent, setAgent] = useState<AgentView | null>(null);
 
   useEffect(() => {
-    refresh();
+    let active = true;
+    let serial = Promise.resolve();
+    const sync = (kind: string) => {
+      serial = serial.then(async () => {
+        if (!active) return;
+        const view = await invoke<AgentView | null>("agent_view");
+        if (!active || !view) return;
+        setAgent(view);
+        if (kind !== "init" || view.draft) setHome(false);
+        if (kind === "draft") return;
+        setPlaying(false);
+        setAssetPreview(null);
+        await refresh();
+        const current = useEditor.getState();
+        if (!current.doc || !active) return;
+        if (kind === "save" || kind === "project" || kind === "init") {
+          setProjectPath(view.path);
+          if (view.saved) setSaved(JSON.stringify(current.doc));
+          setRestored(false);
+          setSaveError(false);
+        }
+        if (kind === "project") {
+          setExampleName("");
+          setThumbs({});
+          setWaveforms({});
+          backfillRef.current.clear();
+          setProjectEpoch(n => n + 1);
+          selectMany([]);
+          setPlayhead(0);
+        } else if (kind === "edit") {
+          const end = current.doc.clips.reduce((t,c) => Math.max(t,c.start + c.duration),0);
+          selectMany(current.selected.filter(id => current.doc!.clips.some(c => c.id === id)));
+          setPlayhead(Math.min(current.playhead, Math.max(0, end - 1)));
+          setStatus("Agent 已更新时间轴，可撤销");
+        }
+      }).catch(e => { if (active) setStatus(String(e)); });
+    };
+    const stop = listen<string>("mircut-agent", event => sync(event.payload));
+    void stop.then(() => sync("init")).catch(() => {});
+    return () => {
+      active = false;
+      void stop.then(unlisten => unlisten()).catch(() => {});
+    };
+  }, [refresh, selectMany, setPlayhead, setPlaying, setStatus]);
+
+  useEffect(() => {
+    void refresh().then(()=>{const d=useEditor.getState().doc;if(d){if(d.clips.length||d.assets.length||d.subtitles?.cues.length)setRestored(true);else setSaved(JSON.stringify(d))}});
     refreshProjectPath();
     loadRecentProjects();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -932,6 +1070,7 @@ export default function App() {
             .catch(() => {});
         }
         setStatus(`已导入 ${path.split("/").pop()}`);
+        return asset;
       } catch (e) {
         setStatus(`导入失败: ${e}`);
       }
@@ -943,7 +1082,12 @@ export default function App() {
   const onPickFolder = useCallback(async () => {
     const picked = await openDialog({
       multiple: true,
-      filters: [{ name: "媒体", extensions: ["mp4", "mov", "mkv", "webm", "mp3", "wav", "aac", "jpg", "png"] }],
+      filters: [
+        { name: "媒体", extensions: Object.values(mediaExtensions).flat() },
+        { name: "视频", extensions: mediaExtensions.video },
+        { name: "音频", extensions: mediaExtensions.audio },
+        { name: "图片", extensions: mediaExtensions.image },
+      ],
     });
     const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
     if (paths.length === 0) return;
@@ -965,51 +1109,152 @@ export default function App() {
       let n = 0;
       for (const path of paths) {
         if (known.has(path)) continue;
-        await importOnePath(path);
-        n += 1;
+        if(await importOnePath(path)) n += 1;
       }
       await refresh();
-      setStatus(`文件夹导入完成:新增 ${n} 个(跳过已导入 ${paths.length - n} 个)`);
+      setStatus(`文件夹导入完成:新增 ${n} 个(跳过或失败 ${paths.length - n} 个)`);
     } catch (e) {
       setStatus(`扫描失败: ${e}`);
     }
   }, [importOnePath]);
 
-  const addToTimeline = useCallback(
-    async (assetId: string) => {
-      if (!doc) return;
-      try {
-        await api.dropAsset(assetId, "__newlayer__", playheadRef.current, null);
-      } catch (e) {
-        setStatus(`添加失败: ${String(e).slice(0, 120)}`);
-      }
+  const appendShots = useCallback(
+    async (assetIds: string[]) => {
+      const id = await invoke<string>("append_shots", { assetIds });
       setAssetPreview(null);
+      setPlaying(false);
+      const updated = await api.getDocument();
+      setPlayhead(updated.clips.find((c) => c.id === id)?.start ?? 0);
+      selectClip(id);
       await refresh();
+      setStatus(`已追加 ${assetIds.length} 个镜头，可一次撤销`);
     },
-    [doc]
+    [selectClip, setPlayhead, setPlaying, refresh, setStatus]
+  );
+
+  const importMusic = useCallback(async () => {
+    const picked = await openDialog({
+      multiple: false,
+      filters: [{ name: "配乐", extensions: mediaExtensions.audio }],
+    });
+    const path = Array.isArray(picked) ? picked[0] : picked;
+    if (!path) return;
+    const asset = await importOnePath(path);
+    if (asset?.has_audio && !asset.has_video) {
+      setStatus("配乐已导入，可在制作短版时选择");
+      return asset.id;
+    }
+    else if (asset) setStatus("请选择独立音频文件作为配乐");
+  }, [importOnePath, setStatus]);
+
+  const importShots = useCallback(async () => {
+    const picked = await openDialog({
+      multiple: true,
+      filters: [
+        {
+          name: "视频和图片",
+          extensions: [...mediaExtensions.video, ...mediaExtensions.image],
+        },
+      ],
+    });
+    const files = Array.isArray(picked) ? picked : picked ? [picked] : [];
+    if (!files.length) return;
+    const ids: string[] = [];
+    const failed: string[] = [];
+    for (const path of files) {
+      const asset = await importOnePath(path);
+      if (asset?.has_video) ids.push(asset.id);
+      else failed.push(path.split(/[\\/]/).pop()!);
+    }
+    if (ids.length) await appendShots(ids);
+    if (failed.length) setStatus(`成功 ${ids.length} 个，导入失败 ${failed.length} 个 · ${failed.join("、")}`);
+  }, [appendShots, importOnePath, setStatus]);
+
+  const addToTimeline = useCallback(
+    async (input: string | string[]) => {
+      const ids = Array.isArray(input) ? input : [input];
+      const shots: string[] = [];
+      try {
+        for (const id of ids) {
+          const a = doc?.assets.find((a) => a.id === id);
+          if (!a) continue;
+          if (a.has_video && !a.path.startsWith("text://") && !/\.(txt|srt|ass|md|lrc)$/i.test(a.path)) {
+            shots.push(id);
+          } else {
+            await api.dropAsset(id, "__newlayer__", playheadRef.current, null);
+          }
+        }
+        setAssetPreview(null);
+        if (shots.length) await appendShots(shots);
+        else await refresh();
+      } catch (e) {
+        await refresh();
+        setStatus(String(e));
+      }
+    },
+    [doc, appendShots, refresh, setStatus]
   );
 
   const onSplit = useCallback(async () => {
-    if (selected.length !== 1) return;
-    await api.splitClip(selected[0], playheadRef.current);
-    await refresh();
-  }, [selected]);
+    if (!doc || selected.length !== 1) return;
+    const clip = doc.clips.find((item) => item.id === selected[0]);
+    const pos = playheadRef.current;
+    if (!clip || doc.tracks.find((track) => track.id === clip.track_id)?.locked) return;
+    if (pos <= clip.start || pos >= clip.start + clip.duration) {
+      setStatus("请把播放头移到选中片段内部");
+      return;
+    }
+    try {
+      await api.splitClip(clip.id, pos);
+      await refresh();
+    } catch (error) {
+      setStatus(`分割失败，${error}`);
+    }
+  }, [doc, selected, refresh, setStatus]);
 
+  // 只有本轨剪点会改变时才询问，独立的配乐、字幕和标记不随本轨移动。
+  const checkRipple=useCallback(async(ids:string[],enabled:boolean):Promise<boolean|null>=>{
+    const d=useEditor.getState().doc;
+    if(!enabled||!d)return enabled;
+    const clips=d.clips.filter(c=>ids.includes(c.id));
+    const at=Math.min(...clips.map(c=>c.start));
+    const tracks=new Set(clips.map(c=>c.track_id));
+    const later=d.clips.some(c=>tracks.has(c.track_id)&&!ids.includes(c.id)&&c.start>at);
+    const others=new Set(d.clips.filter(c=>!tracks.has(c.track_id)&&c.start+c.duration>at).map(c=>c.track_id));
+    const cues=d.subtitles?.cues.filter(c=>c.end>at).length??0;
+    const affected=[cues&&cues+" 句字幕",others.size&&others.size+" 条其他轨道",d.markers?.some(m=>m.t>at)&&"标记",d.image_overlays?.some(o=>o.end>at)&&"贴纸",d.text_overlays?.some(o=>o.end>at)&&"文字"].filter(Boolean);
+    if(!later||!affected.length)return enabled;
+    setPlaying(false);
+    return new Promise(resolve=>{
+      const modal=dialogs.confirm({
+        title:"如何处理后续镜头？",content:affected.join("、")+" 将保留原位。移动本轨后，这些内容可能和画面错开。",
+        okText:"仅移动本轨",cancelText:"取消",
+        onOk:()=>resolve(true),onCancel:()=>resolve(null),
+        footer:(_, {OkBtn,CancelBtn})=><><CancelBtn/><button className="btn" onClick={()=>{modal.destroy();resolve(false)}}>保留空隙</button><OkBtn/></>
+      });
+    });
+  },[setPlaying,dialogs]);
   /// 删除:多选走组合命令(一次撤销),单选走原命令。
   const onRemove = useCallback(async () => {
-    if (selected.length === 0) return;
-    if (selected.length === 1) await api.removeClip(selected[0]);
-    else await api.removeClips(selected);
-    selectMany([]);
-    await refresh();
-  }, [selected]);
+    if (!doc || selected.length === 0) return;
+    const locked = new Set(doc.tracks.filter((track) => track.locked).map((track) => track.id));
+    if (doc.clips.some((clip) => locked.has(clip.track_id) && selected.includes(clip.id))) {
+      setStatus("选区包含已锁定的轨道，请先解锁");
+      return;
+    }
+    try {
+      const ripple=await checkRipple(selected,useAppSettings.getState().ripple);
+      if(ripple===null)return;
+      if(selected.length===1)await api.removeClip(selected[0],ripple);
+      else await api.removeClips(selected,ripple);
+      selectMany([]);
+      await refresh();
+    } catch (error) {
+      setStatus(`删除失败，${error}`);
+    }
+  }, [doc, selected, selectMany, refresh, setStatus]);
 
-  const onBatchRemove = useCallback(async () => {
-    if (selected.length === 0) return;
-    await api.removeClips(selected);
-    selectMany([]);
-    await refresh();
-  }, [selected]);
+  const onBatchRemove=onRemove;
 
   const onBatchAudio = useCallback(async (volume: number | null, muted: boolean | null) => {
     if (selected.length === 0) return;
@@ -1019,7 +1264,9 @@ export default function App() {
 
   const onRippleDelete = useCallback(async () => {
     if (selected.length !== 1) return;
-    await api.rippleDelete(selected[0]);
+    const ripple=await checkRipple(selected,true);
+    if(ripple===null)return;
+    await api.removeClip(selected[0],ripple);
     selectMany([]);
     await refresh();
   }, [selected]);
@@ -1070,13 +1317,13 @@ export default function App() {
             break;
           }
           case "remove":
-            await api.removeClip(clipId);
-            selectMany(selected.filter((id) => id !== clipId));
+          case "ripple-remove":{
+            const ripple=await checkRipple([clipId],action==="ripple-remove"||useAppSettings.getState().ripple);
+            if(ripple===null)return;
+            await api.removeClip(clipId,ripple);
+            selectMany(selected.filter(id=>id!==clipId));
             break;
-          case "ripple-remove":
-            await api.rippleDelete(clipId);
-            selectMany(selected.filter((id) => id !== clipId));
-            break;
+          }
           case "detach-audio":
             await api.detachAudio(clipId);
             break;
@@ -1129,91 +1376,121 @@ export default function App() {
     }
   }, []);
 
-  /// 新建/打开/导入都会替换当前工程:有内容时先确认,防丢稿。
-  const confirmDiscard = useCallback(
-    () =>
-      new Promise<boolean>((resolve) => {
-        if (!doc?.clips.length && !doc?.assets.length) return resolve(true);
-        AntdModal.confirm({
-          title: "当前工程尚未保存",
-          content: "继续操作将丢失未保存的内容。",
-          okText: "继续",
-          cancelText: "取消",
-          maskClosable: true,
-          onOk: () => resolve(true),
-          onCancel: () => resolve(false),
-        });
-      }),
-    [doc]
-  );
+  const save = useCallback(async (asCopy=false) => {
+    const target = (!asCopy && projectPath) || await saveDialog({
+      defaultPath: (asCopy&&projectPath?projectPath.replace(/(\.json)?$/i,"-副本.json"):projectPath) ?? (exampleName ? exampleName + "-副本.json" : "MirCut.json"),filters:[{name:"MirCut 工程",extensions:["json"]}]
+    });
+    if (!target) return false;
+    try {
+      if(asCopy&&target===projectPath){setStatus("请为副本选择其他文件名");return false;}
+      const snapshot=await api.saveProject(target);
+      setSaved(JSON.stringify(normalizeDoc(snapshot)));setRestored(false);setSaveError(false);
+      setProjectPath(target); await loadRecentProjects();setStatus("工程已保存");
+      return true;
+    } catch (error) {
+      setSaveError(true);setStatus("保存失败，原工程保留。"+String(error));return false;
+    }
+  },[projectPath,exampleName,loadRecentProjects,setStatus]);
+  const onSaveProject=useCallback(()=>save(false),[save]);
+  const updates = useSoftwareUpdate({
+    english: lang === "en", unsaved: dirty || restored || (!!exampleName && !projectPath), exporting: exportDialog,
+    save: onSaveProject, stop: () => setPlaying(false),
+    close: () => { setUpdatesOpen(false); setSettingsOpen(false); },
+  });
+  const openUpdates = (check = false) => {
+    setUpdatesOpen(true);
+    if (check || !updates.available) void updates.check();
+  };
+  const updateControl = <button className="btn update-entry" onClick={() => openUpdates()}
+    aria-label={updates.label} aria-haspopup="dialog" data-available={updates.available}
+    title={`MirCut v${APP_VERSION} · ${updates.label}`}>
+    <span className="update-current">v{APP_VERSION}</span>
+    <span className="update-indicator">
+      {updates.available ? <ArrowCircleUp weight="fill" aria-hidden/> : <ArrowsClockwise aria-hidden/>}
+      <span>{updates.badge}</span>
+    </span>
+  </button>;
+  const onSaveAsProject=useCallback(()=>save(true),[save]);
+  async function manageProject(action:"relink_project"|"collect_project"|"export_cover"){
+    try{
+      setPlaying(false);
+      if(action==="export_cover"){
+        const path=await saveDialog({defaultPath:"封面.png",filters:[{name:"PNG 图片",extensions:["png"]}]});
+        if(!path)return;
+        setStatus("正在合成封面…");
+        await invoke(action,{path,tick:playheadRef.current});setStatus("已导出封面 · "+path);
+      }else{
+        const directory=await openDialog({directory:true,multiple:false,title:action==="collect_project"?"选择工程副本的存放目录":"选择缺失素材所在的文件夹"});
+        if(!directory)return;
+        if(action==="collect_project"){
+          setStatus("正在复制工程和素材…");
+          setStatus("已收集到 "+await invoke<string>(action,{directory}));
+        }else{
+          const [linked,missing]=await invoke<[number,number]>(action,{directory});
+          if(linked){setThumbs({});setWaveforms({});backfillRef.current.clear();await refresh();}
+          setStatus("已重链 "+linked+" 项，仍缺少 "+missing+" 项。请检查同名素材，可撤销。");
+        }
+      }
+    }catch(e){setStatus(String(e));}
+  }
+  const confirmDiscard=useCallback(async()=>{
+    const actual=await api.getDocument();
+    if(saved!==null ? JSON.stringify(normalizeDoc(actual))===saved : !(actual.clips.length||actual.assets.length||actual.subtitles?.cues.length))return true;
+    return new Promise<boolean>((resolve)=>{
+      const modal=dialogs.confirm({
+        title:"当前工程尚未保存",content:"继续操作会放弃未保存的更改。",
+        okText:"保存并继续",cancelText:"取消",
+        onOk:async()=>{resolve(await save())}, onCancel:()=>resolve(false),
+        footer:(_, {OkBtn,CancelBtn})=><><CancelBtn/><button className="btn danger" onClick={()=>{modal.destroy();resolve(true)}}>放弃并继续</button><OkBtn/></>,
+      });
+    });
+  },[saved,save,dialogs]);
 
-  const onNewProject = useCallback(async () => {
+  const startProject = useCallback(async (example?: Example) => {
     if (!(await confirmDiscard())) return;
     try {
-      await api.newProject();
-      setProjectPath(null);
+      if (example) setStatus("正在准备示例素材…");
+      const next=example ? await api.openExample(example.id,await invoke<string>("short_revision")) : await api.newProject();
+      setSaved(JSON.stringify(normalizeDoc(next))); setRestored(false);setSaveError(false);setProjectEpoch(n=>n+1);
+      setExampleName(example?.name??"");
+      setThumbs({});setWaveforms({});backfillRef.current.clear();
+      setProjectPath(null);setAssetPreview(null);
+      reveal("media");reveal("preview");
+      selectMany([]);
+      setPlayhead(0);
+      setPlaying(false);
       await refresh();
-      setStatus("已新建工程");
+      setHome(false);
+      setStatus(example ? "示例副本 · "+example.lesson+"，按 Ctrl+S 另存为自己的工程" : "已新建工程");
     } catch (e) {
-      setStatus(`新建失败: ${e}`);
+      setStatus((example ? "示例打开失败，" : "新建失败，")+String(e));
     }
     setFileMenuOpen(false);
-  }, [confirmDiscard]);
-
-  /// 保存:已有路径则直接存,否则弹框(等价另存为)。
-  const onSaveProject = useCallback(async () => {
-    let target = projectPath;
-    if (!target) {
-      const picked = await saveDialog({
-        defaultPath: "veditor-project.json",
-        filters: [{ name: "VEditor 项目", extensions: ["json"] }],
-      });
-      target = picked ?? null;
-      if (!target) return;
-    }
-    try {
-      await api.saveProject(target);
-      setProjectPath(target);
-      await loadRecentProjects();
-      setStatus("项目已保存");
-    } catch (e) {
-      setStatus(`保存失败: ${e}`);
-    }
-    setFileMenuOpen(false);
-  }, [projectPath, loadRecentProjects]);
-
-  const onSaveAsProject = useCallback(async () => {
-    const picked = await saveDialog({
-      defaultPath: projectPath ?? "veditor-project.json",
-      filters: [{ name: "VEditor 项目", extensions: ["json"] }],
-    });
-    if (!picked) return;
-    try {
-      await api.saveProject(picked);
-      setProjectPath(picked);
-      await loadRecentProjects();
-      setStatus("项目已另存为");
-    } catch (e) {
-      setStatus(`另存失败: ${e}`);
-    }
-    setFileMenuOpen(false);
-  }, [projectPath, loadRecentProjects]);
+  }, [confirmDiscard, reveal, refresh, selectMany, setPlayhead, setPlaying, setStatus]);
+  const onNewProject = useCallback(() => startProject(),[startProject]);
 
   const openProjectPath = useCallback(
     async (path: string) => {
     if (!(await confirmDiscard())) return;
     try {
-      await api.openProject(path);
+      const opened=await api.openProject(path);
+      setExampleName("");
+      setSaved(JSON.stringify(normalizeDoc(opened)));setRestored(false);setSaveError(false);
+      setPlaying(false);setPlayhead(0);selectMany([]);setAssetPreview(null);
+      setThumbs({});setWaveforms({});backfillRef.current.clear();
       setProjectPath(path);
       await loadRecentProjects();
       await refresh();
-      setStatus("项目已打开");
+      setHome(false);
+      setProjectEpoch(n=>n+1);
+      const missing=await invoke<number>("missing_sources");
+      setStatus(missing?"缺少 "+missing+" 项素材，请从「文件」选择「重链缺失素材」":"项目已打开");
     } catch (e) {
       setStatus(`打开失败: ${e}`);
     }
     setFileMenuOpen(false);
     },
-    [confirmDiscard, loadRecentProjects]
+    [confirmDiscard, loadRecentProjects, refresh, selectMany, setPlayhead, setPlaying, setStatus]
   );
 
   const onOpenProject = useCallback(async () => {
@@ -1226,6 +1503,58 @@ export default function App() {
     await openProjectPath(path);
   }, [openProjectPath]);
 
+  const returnHome = () => {
+    setPlaying(false);
+    setStatus("");
+    setCanResume(true);
+    setHome(true);
+    void loadRecentProjects();
+  };
+  const launch = useCallback(async (action: () => Promise<void>) => {
+    if (launchBusy) return;
+    setLaunchBusy(true);
+    setStatus("");
+    try { await action(); }
+    catch (e) { setStatus(String(e)); }
+    finally { setLaunchBusy(false); }
+  }, [launchBusy, setStatus]);
+
+  async function startTool(tool: QuickTool) {
+    let current=useEditor.getState().doc!;
+    if (tool==="dub") {
+      if (!current.subtitles?.cues.length) {
+        const file=await openDialog({title:"选择要配音的字幕",multiple:false,filters:[{name:"SRT 字幕",extensions:["srt"]}]});
+        if (typeof file!=="string") return;
+        const count=await invoke<number>("import_srt",{path:file});
+        await refresh();
+        if (!count) {setStatus("没有找到有效的 SRT 字幕");return;}
+      }
+      setHome(false); reveal("subtitles"); setVoiceStep("dub");
+      return;
+    }
+    if (!mainShots(current).length) {
+      await importShots();
+      current=useEditor.getState().doc!;
+      if (!mainShots(current).length) return;
+    }
+    const shots=mainShots(current);
+    if (tool==="captions") {
+      setHome(false); reveal("subtitles"); setVoiceStep("captions");
+      return;
+    }
+    if (tool==="beat") {
+      if (shots.length<2 || requiresPrecision(current,shots)) {
+        setStatus(shots.length<2?"卡点需要至少两个镜头，请先追加素材。":"多轨或已有字幕的工程请逐段修剪，避免打乱同步。");
+      } else {
+        const music=current.assets.find(a=>a.has_audio && !a.has_video && a.duration_secs>0);
+        const id=music?.id ?? await importMusic();
+        await refresh();
+        if (id) setBeatMusic(id);
+      }
+    }
+    setHome(false); reveal("assistant");
+  }
+
   const onImportJianying = useCallback(async () => {
     setFileMenuOpen(false);
     const picked = await openDialog({ multiple: false, directory: true });
@@ -1235,6 +1564,9 @@ export default function App() {
     setStatus("导入剪映草稿...");
     try {
       await invoke("import_jianying", { draftDir: dir });
+      setExampleName("");
+      setSaved(null);setRestored(false);setSaveError(false);setProjectEpoch(n=>n+1);
+      setPlaying(false);setPlayhead(0);selectMany([]);setThumbs({});setWaveforms({});backfillRef.current.clear();
       setProjectPath(null);
       await refresh();
       setStatus("剪映草稿已导入");
@@ -1252,7 +1584,11 @@ export default function App() {
   );
 
   /// 多选点击:直接用 store action。
-  const onClipClick = selectClip;
+  const onClipClick = useCallback((...args: Parameters<typeof selectClip>) => {
+    setAssetPreview(null);
+    if (!assistantOpen && !studioLayout.pinned) setTool("inspector");
+    selectClip(...args);
+  }, [selectClip, assistantOpen, studioLayout.pinned]);
 
   /// 移除标记。
   /// 编辑标记标签/颜色(属性面板/列表内联编辑)。
@@ -1450,10 +1786,19 @@ export default function App() {
   /// 音量包络拖拽提交(Timeline 音频块音量线)。
   /// 音量曲线编辑模式:进入编辑的纯音频块集合;进入前快照(取消时还原)。
   const [curveEditIds, setCurveEditIds] = useState<Set<string> | null>(null);
+  useEffect(() => { if (curveEditIds) showInspector(); }, [curveEditIds, showInspector]);
+  useEffect(() => {
+    if (projectEpoch) {
+      setTool("media"); setAssistantOpen(false); setExpanded(false);
+      setBeatMusic(""); setVoiceStep(null); setFraming(null); setCurveEditIds(null);
+      curveSnapshotRef.current.clear();
+    }
+  }, [projectEpoch]);
   const curveSnapshotRef = useRef<Map<string, { kfs: { t: number; value: number; interp: string; bezier?: { c1x: number; c1y: number; c2x: number; c2y: number } }[] }>>(new Map());
 
   /// 打开标记面板:已在布局中则激活该标签;否则加入并转独立浮窗。
   const openMarkersPanel = useCallback(() => {
+    if (studio) { reveal("markers"); return; }
     const m = modelRef0.current!;
     if (m.getNodeById("markers")) {
       m.doAction(Actions.selectTab("markers"));
@@ -1467,7 +1812,7 @@ export default function App() {
       m.doAction(Actions.popoutTab("markers", "float"));
       persistLayout(m);
     }, 50);
-  }, []);
+  }, [studio, reveal]);
 
   /// 进入曲线编辑(传入选中的片段 id,内部过滤出纯音频块)。
   const enterCurveEdit = useCallback((ids: string[]) => {
@@ -1523,7 +1868,9 @@ export default function App() {
   const onClipTrim = useCallback(
     async (clipId: string, edge: "left" | "right", newStart: number, newDuration: number, ripple: boolean) => {
       try {
-        await api.trimClip(clipId, edge, newStart, newDuration, ripple);
+        const choice=await checkRipple([clipId],ripple);
+        if(choice===null)return;
+        await api.trimClip(clipId,edge,newStart,newDuration,choice);
       } catch (e) {
         setStatus(`修剪失败: ${String(e).slice(0, 120)}`);
       }
@@ -1567,12 +1914,12 @@ export default function App() {
         grade: { brightness: 0, contrast: 1, saturation: 1, temperature: 0 },
         volume: { keyframes: [] },
       };
-      fx.rect = rect;
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("set_clip_fx", { clipId, fx });
+      if (!await api.setClipFx(clipId, { ...fx, rect })) {
+        setStatus("无法调整画面，请检查片段是否存在或轨道是否锁定");
+      }
       await refresh();
     },
-    [doc]
+    [doc, refresh, setStatus]
   );
 
   /// 图像尺寸:将选中的视频片段按指定模式适配合成画布(经 fx.rect 持久化,
@@ -1756,23 +2103,7 @@ export default function App() {
     }
   }, [doc]);
 
-  const onRemoveSilence = useCallback(async () => {
-    const asset = doc?.assets.find((a) => a.has_audio);
-    if (!asset) {
-      setStatus("无音频素材");
-      return;
-    }
-    setStatus("去静音处理中...");
-    try {
-      const n = await invoke<number>("remove_silence", { path: asset.path });
-      await refresh();
-      setStatus(`已去除静音,重剪为 ${n} 段`);
-    } catch (e) {
-      setStatus(`去静音失败: ${e}`);
-    }
-  }, [doc]);
-
-  /// Preview 单选(面板包装层不再传内联箭头,保住 memo)。
+  // 画布单击用于选层和直接拖动。保留正在查找的素材或工具。
   const onSelectClipPlain = useCallback((id: string) => selectClip(id, false), [selectClip]);
 
   /// 变换工具旋转提交:rotate 静态单帧关键帧(t=0 全程生效)。
@@ -1802,14 +2133,26 @@ export default function App() {
         return;
       }
       // 设置弹窗正在录制新快捷键:全局按键让位,避免按 S 录制时真的分割片段
-      if (isShortcutCapturing()) {
+      if (isShortcutCapturing() || exportDialog || (tgt instanceof HTMLButtonElement && e.key === " ")) {
         return;
       }
       // 任何弹窗打开(设置/关于/更新/布局/导出)时,单键快捷键全部让位
       if ([...document.querySelectorAll(".ant-modal-wrap")].some((m) => getComputedStyle(m).display !== "none")) {
         return;
       }
+      if (home) {
+        if (e.ctrlKey || e.metaKey) {
+          const key=e.key.toLowerCase();
+          if (["n","o",","].includes(key)) e.preventDefault();
+          if (launchBusy) return;
+          if (key==="n") void launch(onNewProject);
+          if (key==="o") void launch(onOpenProject);
+          if (key===",") { setSettingsTab(null); setSettingsOpen(true); }
+        }
+        return;
+      }
       const seekTo = (t: number) => {
+        setPlaying(false);
         playheadRef.current = Math.max(0, t);
         setPlayhead(playheadRef.current);
       };
@@ -1833,8 +2176,25 @@ export default function App() {
         }
         return;
       }
+      if (e.altKey && ["ArrowLeft","ArrowRight"].includes(e.key) && doc) {
+        const shots=mainShots(doc);
+        const ids=useEditor.getState().selected;
+        const i=shots.findIndex(c=>c.id===ids[0]);
+        const j=i+(e.key==="ArrowLeft"?-1:1);
+        if(ids.length===1 && i>=0 && shots[j]){
+          e.preventDefault();
+          if(requiresPrecision(doc,shots)){setStatus("有其他轨道或时间标记，已保留原有位置");return;}
+          const order=plan(shots);
+          order.splice(j,0,...order.splice(i,1));
+          setPlaying(false);
+          void invoke("arrange_shots",{expected:plan(shots),order}).then(async()=>{
+            setPlayhead(order.slice(0,j).reduce((n,shot)=>n+shot[1],0));await refresh();
+          }).catch(err=>setStatus(String(err)));
+        }
+        return;
+      }
       if (e.altKey) return;
-      const { playhead: ph, doc: docNow, selected: selNow } = useEditor.getState();
+      const { doc: docNow, selected: selNow } = useEditor.getState();
       // 快捷键可配置(设置 -> 快捷键):按键 -> 动作,用户映射优先,缺项回退默认表。
       // 字母键统一小写比较(i/I 同键),空格/方向键用规范名。
       const combo = normalizeCombo(e);
@@ -1843,6 +2203,7 @@ export default function App() {
       const action = Object.entries(bound).find(([, c]) => c === combo)?.[0];
       if (!action) return;
       e.preventDefault();
+
       switch (action) {
         case "split":
           onSplit();
@@ -1885,30 +2246,20 @@ export default function App() {
           );
           break;
         }
-        case "setIn": {
-          // 播放头设为选中片段入点(剪映/PR 习惯)
-          if (selNow.length === 1 && docNow) {
-            const c = docNow.clips.find((x) => x.id === selNow[0]);
-            if (c && ph > c.start) {
-              const delta = ph - c.start;
-              api
-                .trimClip(selNow[0], "left", ph, Math.max(1, c.duration - delta), false)
-                .then(refresh)
-                .catch(() => setStatus("入点设置失败"));
-            }
-          }
-          break;
-        }
+        case "setIn":
         case "setOut": {
-          if (selNow.length === 1 && docNow) {
-            const c = docNow.clips.find((x) => x.id === selNow[0]);
-            if (c && ph > c.start) {
-              api
-                .trimClip(selNow[0], "right", c.start, Math.max(1, ph - c.start), false)
-                .then(refresh)
-                .catch(() => setStatus("出点设置失败"));
-            }
+          const c = selNow.length === 1 && docNow?.clips.find(x => x.id === selNow[0]);
+          if (!c) break;
+          const tick = playheadRef.current;
+          const end = c.start + c.duration;
+          if (tick <= c.start || tick >= end) {
+            setStatus("请先将播放头放在所选片段内部");
+            break;
           }
+          setPlaying(false);
+          const left = action === "setIn";
+          void onClipTrim(c.id, left ? "left" : "right", left ? tick : c.start,
+            left ? end - tick : tick - c.start, useAppSettings.getState().ripple);
           break;
         }
         case "marker":
@@ -1934,63 +2285,76 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
     // playhead 故意不在依赖里(读 ref);selected/doc 经 getState() 在回调内取新值。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, fps, doc, onUndo, onRedo, onNewProject, onOpenProject, onSaveProject, onSplit, onRemove, toggleMarkerAtPlayhead]);
+  }, [home, launchBusy, launch, exportDialog, playing, fps, doc, onUndo, onRedo, onNewProject, onOpenProject, onSaveProject, onSplit, onRemove, onClipTrim, toggleMarkerAtPlayhead]);
 
   /// PanelContext value:memo 化 + 回调全部 useCallback ——
   /// 引用只在数据真正变化时更新,播放期 5Hz playhead 更新不再重渲染无关面板
   /// (MediaLibrary/RightPanel/各 memo Tab 由子组件 memo 拦截)。
   const panelValue = useMemo(
     () => ({
-      doc, thumbs, waveforms, selected, playing, playSpeed, playheadRef,
+      studio, side, studioLayout, updateStudio, toggleAssistant, pinInspector, expanded, setExpanded, projectEpoch, recentProjects, onOpenProject, openProjectPath, reveal, frameShot, exportStory,
+      doc, thumbs, waveforms, selected, playing, playSpeed, playheadRef, beatMusic, setBeatMusic,
       renderMode, assetPreview, status, fps, dragKind, dragAssetId, alignEdges,
       setPlaying, setPlayhead, setPlaySpeed, setDragKind, setDragAssetId,
-      setAssetPreview, setTcDraft, setStatus, selectMany, onClipClick, onClipAction,
+      setAssetPreview, setTcDraft, setStatus, selectMany, onClipClick, onClipAction, onSplit, onRemove,
       onClipMove, onClipTrim, onSetVolumeKeyframe, onSetAudioFade, onRollEdit,
       onRemoveMarker, onSetMarker, markSpacePan, curveEditIds, enterCurveEdit, exitCurveEdit, openMarkersPanel,
       onMoveClips, onDropPackItem, onDropAsset, onReorderTrack,
       onClipRangeSet, onRenameTrack, onRemoveTrack, onDuplicateClip,
       onToggleTrack, onToggleTrackMedia, onToggleLaneView,
       onPickFolder, onImportFiles, onImportFolder, onImportPack, onApplyPackItem,
-      addToTimeline, refresh, onSwitchRenderMode, onSetRect, onStickerMove,
+      importMusic, importShots, appendShots, addToTimeline, refresh, onSwitchRenderMode, onSetRect, onStickerMove,
       clearAssetPreview, fmtTimecode, parseTimecode, onBatchRemove, onBatchAudio,
       onRemoveAsset, onDeleteAssetFile, spaceHeld,
-      tcDraft, onDetectBeats, onRemoveSilence, onSelectClipPlain,
+      tcDraft, onDetectBeats, onSelectClipPlain,
       editingTextClipId, beginTextEdit, onSetRotate,
       tps: doc ? doc.timebase.num / Math.max(1, doc.timebase.den) : 30,
       autoSelect, setAutoSelect, editMode, setEditMode, snapOn, setSnapOn,
       progressMode, setProgressMode,
     }),
     [
-      doc, thumbs, waveforms, selected, playing, playSpeed, renderMode, curveEditIds,
+      studio, side, studioLayout, updateStudio, toggleAssistant, pinInspector, expanded, projectEpoch, recentProjects, onOpenProject, openProjectPath, reveal, frameShot, exportStory,
+      doc, thumbs, waveforms, selected, playing, playSpeed, renderMode, curveEditIds, beatMusic,
       assetPreview, status, fps, dragKind, dragAssetId, alignEdges, tcDraft,
-      autoSelect, editMode, snapOn, doc?.timebase,
-      setPlayhead, clearAssetPreview, onImportFiles, onPickFolder, addToTimeline,
+      autoSelect, editMode, snapOn, progressMode, doc?.timebase,
+      setPlayhead, clearAssetPreview, onImportFiles, onPickFolder, importMusic, importShots, appendShots, addToTimeline,
       onSplit, onRemove, onUndo, onRedo, onBatchRemove, onBatchAudio, onClipAction, onClipMove,
       onClipClick, onRemoveMarker, onImportPack, onApplyPackItem, onDropPackItem,
       onStickerMove, onMoveClips, onRollEdit, onSetAudioFade, onSetVolumeKeyframe,
       onClipTrim, onDuplicateClip, onSetRect, onRenameTrack, onRemoveTrack,
       onReorderTrack, onClipRangeSet, onDropAsset, onImportFolder, onToggleTrackMedia,
       onToggleLaneView, onToggleTrack, onSwitchRenderMode, onDetectBeats,
-      onRemoveSilence, onSelectClipPlain, editingTextClipId, beginTextEdit, onSetRotate,
+      onSelectClipPlain, editingTextClipId, beginTextEdit, onSetRotate,
       spaceHeld,
     ]
   );
 
-  if (!doc) return <div style={{ color: "var(--text)", padding: 24 }}>{t("status.loading")}</div>;
+  if (!doc) return <main className="studio-loading" role="status"><strong>MirCut</strong>{t("status.loading")}</main>;
 
   const factory = (node: TabNode) => {
-    const comp = panelComponents[node.getComponent() ?? ""];
-    // React Bits · AnimatedContent:面板内容进入动画(激活切换时有轻反馈)
+    const Component = panelComponents[node.getComponent() ?? ""];
     return (
-      <AnimatedContent distance={10} duration={0.28}>
-        {comp ? comp() : <div style={{ padding: 12 }}>未知面板:{node.getComponent()}</div>}
-      </AnimatedContent>
+      <div style={{height: "100%"}}>
+        {Component ? <Component /> : <div style={{ padding: 12 }}>未知面板:{node.getComponent()}</div>}
+      </div>
     );
   };
 
   /// 窗口菜单面板显隐:显示 = 加入第一个 tabset(工作面板随后转独立浮动
   /// 窗口);隐藏 = deleteTab(浮动/停靠均从布局移除,菜单勾选随动)。
   const togglePanelVisible = (id: string) => {
+    if (studio) {
+      if (id === "assistant") { toggleAssistant(); return; }
+      if (id === "inspector" && studioLayout.pinned && !assistantOpen && !expanded) { pinInspector(false, true); return; }
+      if (id in workspaceTitles) { reveal(side === id ? (id === "media" ? "" : "media") : id); return; }
+      if (id === "preview" || id === "timeline") { setExpanded(false); return; }
+      if (id === "player") {
+        setAssetPreview(null);
+        setExpanded(v => !v);
+        return;
+      }
+    }
+    if(["subtitles","text","sticker","assistant"].includes(id)&&!model.getNodeById(id)){reveal(id);return;}
     const show = hiddenPanels.includes(id);
     if (show) {
       const toId = firstTabsetId(model);
@@ -2036,28 +2400,39 @@ export default function App() {
     }
   };
 
+  const title = projectPath ? projectName(projectPath) : exampleName ? exampleName+" · 示例副本" : restored ? "恢复副本" : "未命名工程";
   return (
-    <ConfigProvider theme={buildAntdTheme(theme, appAccent)} locale={lang === "zh" ? zhCN : enUS} autoInsertSpaceInButton={false}>
-    <ClickSpark sparkColor={theme !== "light" ? "#4ec9ff" : "#1c7ed6"}>
-    <div style={{ background: "var(--bg)", color: "var(--text)", minHeight: "100vh", display: "flex", flexDirection: "column" }}>
+    <ConfigProvider theme={buildAntdTheme(theme, appAccent)} locale={lang === "zh" ? zhCN : enUS} button={{ autoInsertSpace: false }}>
+    <div className={studio ? "editor studio-layout" : "editor"} style={{ background: "var(--bg)", color: "var(--text)", height: "100vh", display: "flex", flexDirection: "column" }}>
+      {home ? <LaunchHome updateControl={updateControl} logo={<BrandMark/>} recent={recentProjects}
+        current={canResume||dirty||projectPath||restored||exampleName ? title+(dirty?" · 未保存":"") : null}
+        resume={()=>setHome(false)} create={()=>launch(onNewProject)} open={()=>launch(onOpenProject)}
+        openPath={path=>launch(()=>openProjectPath(path))}
+        example={item=>launch(()=>startProject(item))} quick={tool=>launch(()=>startTool(tool))}
+        settings={keys=>{setSettingsTab(keys?"shortcuts":null);setSettingsOpen(true)}}
+        busy={launchBusy} status={status}/> : <>
       {/* 顶栏:Logo + 菜单栏 + 导出 */}
-      <header style={{ display: "flex", alignItems: "center", gap: 12, padding: "6px 16px", background: "var(--header)", borderBottom: "1px solid var(--border)" }}>
-        <FilmSlate size={22} />
-        <strong style={{ marginRight: 8 }}>
-          <SplitText text="MirCut" />
-        </strong>
+      <header className="editor-header">
+        <button className="btn editor-brand" title="返回主页，保留当前工程" aria-label="返回主页" onClick={returnHome}>
+          <BrandMark />
+          MirCut
+        </button>
         <MenuBar
           menus={[
             {
               label: t("menu.file"),
               items: [
+                { label: "返回主页", fn: returnHome },
                 { label: t("menu.new"), hint: "Ctrl+N", fn: onNewProject },
                 { label: t("menu.open"), hint: "Ctrl+O", fn: onOpenProject },
                 { label: t("menu.save"), hint: "Ctrl+S", fn: onSaveProject },
                 { label: t("menu.saveAs"), fn: onSaveAsProject },
+                { label:"导出当前帧为封面…",disabled:!doc.clips.length,fn:()=>manageProject("export_cover") },
+                { label:"收集工程和素材…",fn:()=>manageProject("collect_project") },
+                { label:"重链缺失素材…",fn:()=>manageProject("relink_project") },
                 { label: t("menu.importJianying"), fn: onImportJianying },
                 { separator: true },
-                { label: t("menu.checkUpdate"), fn: () => { void checkForUpdates(); setUpdateOpen(true); } },
+                { label: t("menu.checkUpdate"), fn: () => openUpdates(true) },
                 ...(recentProjects.length > 0
                   ? ([{ label: t("menu.recent"), disabled: true }] as MenuItem[])
                   : []),
@@ -2074,9 +2449,9 @@ export default function App() {
                 { label: t("menu.undo"), hint: "Ctrl+Z", fn: onUndo },
                 { label: t("menu.redo"), hint: "Ctrl+Shift+Z", fn: onRedo },
                 { separator: true },
-                { label: t("menu.split"), hint: "S", fn: onSplit, disabled: !selected },
-                { label: t("menu.delete"), hint: "Del", fn: onRemove, disabled: !selected },
-                { label: t("menu.ripple"), fn: onRippleDelete, disabled: !selected },
+                { label: t("menu.split"), hint: "S", fn: onSplit, disabled: selected.length!==1 },
+                { label: t("menu.delete"), hint: "Del", fn: onRemove, disabled: !selected.length },
+                { label: t("menu.ripple"), fn: onRippleDelete, disabled: !selected.length },
                 { separator: true },
                 { label: t("menu.newFileTrack"), fn: onCreateFileTrack },
                 { separator: true },
@@ -2090,25 +2465,29 @@ export default function App() {
                 },
                 { separator: true },
                 { label: t("menu.beats"), fn: onDetectBeats },
-                { label: t("menu.removeSilence"), fn: onRemoveSilence },
+
               ],
             },
             {
               label: t("menu.view"),
               items: [
+                { label:"标准布局", checked:studio, fn:()=>changeLayout(true) },
+                ...(studio ? [{ label: "固定右侧属性", checked: studioLayout.pinned, fn: () => pinInspector(!studioLayout.pinned) }] : []),
+                { label:"自由停靠布局", checked:!studio, fn:()=>changeLayout(false) },
+                { separator:true },
                 { label: t("menu.panelMedia"), checked: !hiddenPanels.includes("media"), fn: () => togglePanelVisible("media") },
                 { label: t("menu.panelCanvas"), checked: !hiddenPanels.includes("preview"), fn: () => togglePanelVisible("preview") },
-                { label: t("menu.panelPlayer"), checked: !hiddenPanels.includes("player"), fn: () => togglePanelVisible("player") },
+                { label: t("menu.panelPlayer"), disabled:studio && !doc.clips.length, checked: !hiddenPanels.includes("player"), fn: () => togglePanelVisible("player") },
                 { label: t("menu.panelTimeline"), checked: !hiddenPanels.includes("timeline"), fn: () => togglePanelVisible("timeline") },
                 { label: t("menu.panelInspector"), checked: !hiddenPanels.includes("inspector"), fn: () => togglePanelVisible("inspector") },
                 { separator: true },
-                ...PANEL_IDS.slice(5).map((id) => ({
+                ...PANEL_IDS.filter(id => !["media","preview","player","timeline","inspector"].includes(id)).map((id) => ({
                   label: panelTitle(id),
                   checked: !hiddenPanels.includes(id),
                   fn: () => togglePanelVisible(id),
                 })),
                 { separator: true },
-                { label: t("menu.saveLayout"), fn: () => persistLayout(model) },
+                { label: t("menu.saveLayout"), disabled:studio, fn: () => persistLayout(model) },
                 {
                   label: t("menu.resetLayout"),
                   fn: () => {
@@ -2117,7 +2496,7 @@ export default function App() {
                     const fresh = Model.fromJson(buildDefaultLayout());
                     modelRef0.current = fresh;
                     setModel(fresh);
-                    setHiddenPanels([]);
+                    changeLayout(true); setTool("media"); setStudioLayout(studioDefaults); syncHiddenFromLayout(fresh);
                   },
                 },
                 {
@@ -2125,14 +2504,14 @@ export default function App() {
                   children: Object.entries(loadLayoutPresets()).length
                     ? Object.entries(loadLayoutPresets()).map(([n, p]) => ({
                         label: n,
-                        checked: localStorage.getItem("veditor-layout-active") === n,
-                        fn: () => applyLayoutPresetByName(n),
+                        checked: !studio && activeLayoutName() === n,
+                        fn: () => { applyDockLayout(p); },
                       }))
                     : [{ label: t("layouts.empty"), disabled: true }],
                 },
                 { label: t("menu.manageLayouts"), fn: () => setLayoutsOpen(true) },
                 { separator: true },
-                { label: t("menu.exportLayout"), fn: () => void exportCurrentLayout() },
+                { label: t("menu.exportLayout"), disabled:studio, fn: () => void exportCurrentLayout() },
                 { label: t("menu.importLayout"), fn: () => void importLayoutFromFile() },
                 { separator: true },
                 {
@@ -2142,13 +2521,12 @@ export default function App() {
                       label: THEME_NAMES[name][lang === "en" ? "en" : "zh"],
                       checked: theme === name,
                       fn: () => {
-                        setTheme(name);
                         applyTheme(name);
                         useAppSettings.getState().set({ theme: name });
                       },
                     })),
                     { separator: true },
-                    { label: t("menu.themeToggle"), fn: () => { const n = toggleTheme(); setTheme(n); useAppSettings.getState().set({ theme: n }); } },
+                    { label: t("menu.themeToggle"), fn: () => { const n = toggleTheme(); useAppSettings.getState().set({ theme: n }); } },
                     { label: t("menu.glass"), checked: appGlass, fn: () => { const on = !useAppSettings.getState().glass; setGlassEffect(on); useAppSettings.getState().set({ glass: on }); } },
                   ],
                 },
@@ -2172,17 +2550,15 @@ export default function App() {
             },
           ]}
         />
-        <span style={{ flex: 1 }} />
-        {updateAvailable && (
-          <button
-            className="update-hint"
-            onClick={() => { void checkForUpdates(); setUpdateOpen(true); }}
-            title={t("update.hasNew")}
-          >
-            <i className="dot" />
-            {t("update.hasNew")}
-          </button>
-        )}
+        <button className="project-save" onClick={onSaveProject} title={projectPath||"保存工程"}>
+          <b>{title}</b>
+          <span>{saveError || snapshotFailed ? <WarningCircle /> : dirty || !projectPath ? <FloppyDisk /> : <CheckCircle />}{saveError?"保存失败":snapshotFailed?"自动快照失败，请手动保存":restored?"恢复副本":dirty?"未保存更改":projectPath?"已保存":"新工程"}</span>
+        </button>
+        <div className="workspace-switch">
+          <button className="btn icon" title="撤销 (Ctrl+Z)" onClick={onUndo}><ArrowUUpLeft/></button>
+          <button className="btn icon" title="重做 (Ctrl+Shift+Z)" onClick={onRedo}><ArrowUUpRight/></button>
+        </div>
+        {updateControl}
         <button
           className="btn sm icon"
           title={`${t("menu.openSettings")} Ctrl+,`}
@@ -2191,136 +2567,63 @@ export default function App() {
         >
           <GearSix size={14} />
         </button>
-        <AntdButton type="primary" icon={<Export size={14} />} onClick={() => setExportDialog(true)} style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 28 }}>{t("menu.export")}</AntdButton>
-        <span
-          title={`${t("about.version")} ${APP_VERSION}`}
-          style={{ fontFamily: "monospace", fontSize: 12, color: "var(--text-dim)", letterSpacing: "0.02em", userSelect: "none" }}
-        >
-          v{APP_VERSION}
-        </span>
+        {studio && <button className="btn tool-ai" aria-pressed={assistantOpen && !expanded}
+          onClick={() => expanded ? reveal("assistant") : toggleAssistant()}><Sparkle />AI 剪辑</button>}
+        <button className={doc.clips.length?"btn primary":"btn"} onClick={exportStory}><UploadSimple/>{t("menu.export")}</button>
       </header>
-
+      {!studio && <nav className="editor-tools" aria-label="编辑工具">
+        <button className="btn" onClick={()=>reveal("media")}>素材</button>
+        <button className="btn" onClick={()=>reveal("text")}>文字</button>
+        <button className="btn" onClick={()=>reveal("subtitles")}>字幕</button>
+        <button className="btn" onClick={()=>reveal("sticker")}>贴纸</button>
+        <button className="btn tool-ai" onClick={()=>reveal("assistant")}><Sparkle weight="fill"/>AI 剪辑</button>
+      </nav>}
       <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
         <div style={{ flex: 1, minHeight: 0 }}>
           <PanelContext.Provider value={panelValue}>
+            {framing && doc.clips.some(c=>c.id===framing) && <FramingDialog clipId={framing} close={()=>setFraming(null)}><StoryPlayer/></FramingDialog>}
             <div ref={dockHostRef} className="dock-host" style={{ width: "100%", height: "100%" }}>
-              <Layout
+              {studio ? <StudioWorkspace panels={panelComponents}/> : <Layout
                 model={model}
                 factory={factory}
                 onModelChange={(m) => persistLayout(m)}
-              />
+              />}
             </div>
           </PanelContext.Provider>
         </div>
-        <div className="statusbar">
+        <div className="statusbar" role="status">
           <span className="statusbar-dot" />
           <span className="statusbar-text">{status}</span>
+          {agent && <AgentReview view={agent}/>}
         </div>
       </div>
 
+      {voiceStep==="captions" && <StoryCaptions fps={fps} end={Math.max(0,...doc.clips.map(c=>c.start+c.duration))}
+        existing={doc.subtitles?.cues.length} close={()=>setVoiceStep(null)}
+        done={dub=>{void refresh().then(()=>setVoiceStep(dub?"dub":null))}}/>}
+      {voiceStep==="dub" && !!doc.subtitles?.cues.length && <DubbingDialog fps={fps} cues={doc.subtitles.cues}
+        close={()=>setVoiceStep(null)} done={n=>{setVoiceStep(null);setStatus("已添加 "+n+" 句配音，可一次撤销");void refresh()}}/>}
+      </>}
+      {dialogHost}
       {/* 设置弹窗(左 tab 右内容) */}
-      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} initialTab={settingsTab} />
-
-      {/* 软件更新窗口:检查结果 / 升级下载进度 / 已是最新 */}
-      <AntdModal
-        open={updateOpen}
-        title={t("update.windowTitle")}
-        footer={null}
-        onCancel={() => setUpdateOpen(false)}
-        width={440}
-      >
-        {updateChecking && <div style={{ fontSize: 12, color: "var(--text-dim)" }}>{t("update.checking")}</div>}
-        {updateError && <div style={{ fontSize: 12, color: "#e5484d" }}>{updateError}</div>}
-        {updateInfo && !updateChecking && updateInfo.updateAvailable && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12 }}>
-              <div style={{ display: "flex", justifyContent: "space-between" }}>
-                <span style={{ color: "var(--text-dim)" }}>{t("update.current")}</span>
-                <span style={{ fontFamily: "monospace" }}>v{updateInfo.current}</span>
-              </div>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span style={{ color: "var(--text-dim)" }}>{t("update.latest")}</span>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <span style={{ fontFamily: "monospace", color: "var(--primary)" }}>v{updateInfo.latest}</span>
-                  <span style={{ fontSize: 10, padding: "1px 8px", borderRadius: 999, fontWeight: 600, color: "#fff", background: "var(--primary)" }}>
-                    {t("update.available")}
-                  </span>
-                </span>
-              </div>
-            </div>
-            {updateInfo.changes.length > 0 && (
-              <div>
-                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)", marginBottom: 4 }}>{t("update.releaseNotes")}</div>
-                <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, lineHeight: 1.7 }}>
-                  {(lang === "en" && updateInfo.changesEn.length > 0 ? updateInfo.changesEn : updateInfo.changes).map((c, i) => (
-                    <li key={i}>{c}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-            {updatePhase === "idle" && (
-              <AntdButton type="primary" block onClick={() => void startUpgrade()} disabled={!updateInfo.downloadUrl}>
-                {t("update.upgrade")}
-              </AntdButton>
-            )}
-            {updatePhase === "downloading" && (
-              <div>
-                <Progress percent={updatePercent} size="small" />
-                <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 4 }}>{t("update.downloading")}</div>
-              </div>
-            )}
-            {updatePhase === "done" && (
-              <div style={{ fontSize: 12, lineHeight: 1.7 }}>
-                <div style={{ color: "var(--ok)", fontWeight: 600 }}>✓ {t("update.downloaded")}</div>
-                <div style={{ color: "var(--text-dim)", wordBreak: "break-all", fontFamily: "monospace", fontSize: 11 }}>{updatePath}</div>
-                <div style={{ color: "var(--text-dim)" }}>{t("update.downloadedHint")}</div>
-              </div>
-            )}
-            {updateInfo.downloadUrl && (
-              <a href={updateInfo.downloadUrl} target="_blank" rel="noreferrer" style={{ fontSize: 12, color: "var(--primary)" }}>
-                {t("update.gotoDownload")}
-              </a>
-            )}
-          </div>
-        )}
-        {updateInfo && !updateChecking && !updateInfo.updateAvailable && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--ok)" }}>✓ {t("update.upToDateMsg")}</div>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
-              <span style={{ color: "var(--text-dim)" }}>{t("update.current")}</span>
-              <span style={{ fontFamily: "monospace" }}>v{updateInfo.current}</span>
-            </div>
-            {updateInfo.changes.length > 0 && (
-              <div>
-                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)", marginBottom: 4 }}>{t("update.releaseNotes")}</div>
-                <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, lineHeight: 1.7 }}>
-                  {(lang === "en" && updateInfo.changesEn.length > 0 ? updateInfo.changesEn : updateInfo.changes).map((c, i) => (
-                    <li key={i}>{c}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-            <AntdButton onClick={() => void checkForUpdates()}>{t("update.recheck")}</AntdButton>
-          </div>
-        )}
+      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} initialTab={settingsTab}
+        updates={updates.panel} />
+      <AntdModal open={updatesOpen} footer={null} width={480} title={t("update.windowTitle")}
+        onCancel={() => { updates.defer(); setUpdatesOpen(false); }}>
+        {updatesOpen && updates.dialog}
       </AntdModal>
 
       {/* 布局方案管理弹窗 */}
-      <LayoutsModal open={layoutsOpen} onClose={() => setLayoutsOpen(false)} model={model} />
+      <LayoutsModal open={layoutsOpen} onClose={() => setLayoutsOpen(false)} model={studio ? null : model}
+        onApply={applyDockLayout} onSwitch={() => { setLayoutsOpen(false); changeLayout(false); }} />
 
-      {/* 关于弹窗(结构参考 opennex 关于窗口) */}
-      <AntdModal open={aboutOpen} title={null} footer={null} onCancel={() => setAboutOpen(false)} width={460}>
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, textAlign: "center", marginBottom: 14 }}>
-          <FilmSlate size={40} />
-          <div style={{ fontSize: 18, fontWeight: 700, marginTop: 4 }}>{t("about.title")}</div>
-          <span style={{ fontFamily: "monospace", fontSize: 12, color: "var(--text-dim)" }}>v{APP_VERSION}</span>
-          <p style={{ fontSize: 12, color: "var(--text-dim)", lineHeight: 1.8, margin: "6px 0 0" }}>{t("about.desc")}</p>
+      <AntdModal open={aboutOpen} title={t("about.title")} footer={null} onCancel={() => setAboutOpen(false)} width={460}>
+        <div className="about-brand">
+          <strong className="editor-brand"><BrandMark />MirCut</strong>
+          <span>v{APP_VERSION}</span>
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12, marginBottom: 16 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0" }}>
-            <span style={{ color: "var(--text-dim)" }}>{t("about.version")}</span>
-            <span style={{ fontFamily: "monospace" }}>v{APP_VERSION}</span>
-          </div>
+        <p className="tool-note">{t("about.desc")}</p>
+        <div className="about-links">
           <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0" }}>
             <span style={{ color: "var(--text-dim)" }}>{t("about.homepage")}</span>
             <a href="https://mircut.zeadix.com" target="_blank" rel="noreferrer" style={{ color: "var(--primary)" }}>mircut.zeadix.com ↗</a>
@@ -2345,19 +2648,19 @@ export default function App() {
 
       {/* 使用帮助弹窗 */}
       <AntdModal open={helpOpen} title={t("help.title")} footer={null} onCancel={() => setHelpOpen(false)} width={540}>
-        <div style={{ display: "flex", flexDirection: "column", gap: 14, fontSize: 12, lineHeight: 1.85 }}>
-          <div>
-            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t("help.quick")}</div>
-            <div style={{ color: "var(--text-dim)", whiteSpace: "pre-line" }}>{t("help.quickSteps")}</div>
-          </div>
-          <div>
-            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t("help.keys")}</div>
-            <div style={{ color: "var(--text-dim)", whiteSpace: "pre-line", fontFamily: "monospace", fontSize: 11.5 }}>{t("help.keysRows")}</div>
-          </div>
-          <div>
-            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t("help.ai")}</div>
-            <div style={{ color: "var(--text-dim)" }}>{t("help.aiText")}</div>
-          </div>
+        <div className="help-guide">
+          <section>
+            <h3>{t("help.quick")}</h3>
+            <ol>{t("help.quickSteps").split("\n").map(step => <li key={step}>{step.replace(/^\d+\.\s*/, "")}</li>)}</ol>
+          </section>
+          <section>
+            <h3>{t("help.keys")}</h3>
+            <div className="help-keys">{t("help.keysRows")}</div>
+          </section>
+          <section>
+            <h3>{t("help.ai")}</h3>
+            <div>{t("help.aiText")}</div>
+          </section>
           <div>
             <div style={{ fontWeight: 600, marginBottom: 4 }}>{t("help.feedback")}</div>
             <div style={{ color: "var(--text-dim)" }}>
@@ -2370,13 +2673,12 @@ export default function App() {
 
       {/* 导出操作窗口(所有导出配置集中于此) */}
       {exportDialog && doc && (
-        <ExportDialog doc={doc} fps={fps} onClose={() => setExportDialog(false)} onStatus={setStatus} />
+        <ExportDialog simple doc={doc} fps={fps} onClose={() => setExportDialog(false)} onStatus={setStatus} />
       )}
 
       {/* 预览音频监听(隐藏 <video> 混音,与导出混音语义对齐) */}
-      <AudioBus doc={doc} playing={playing} playheadRef={playheadRef} />
+      <AudioBus doc={doc} playSpeed={playSpeed} playing={playing} playheadRef={playheadRef} />
     </div>
-    </ClickSpark>
     </ConfigProvider>
   );
 }

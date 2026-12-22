@@ -1,15 +1,14 @@
-//! 媒体:导入/探测/缩略图/波形/代理/节拍/去静音/素材元数据(自动拆分自 main.rs)。
+//! 媒体:导入/探测/缩略图/波形/代理/节拍/素材元数据(自动拆分自 main.rs)。
 use crate::diag;
 use crate::render::SeekResult;
 use crate::state::AppState;
+use crate::state::EditorState as State;
 use crate::util::{base64_encode, uuid_of};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::Manager;
-use tauri::State;
-use veditor_ai::Transcriber;
-use veditor_core::{AddClip, Asset, SetAssetMeta, TagAsset, TrackKind};
+use veditor_core::{Asset, SetAssetMeta, TagAsset};
 use veditor_media::MediaInfo;
 
 #[tauri::command(async)]
@@ -105,9 +104,14 @@ pub(crate) fn preview_asset_frame(
     render_preview_frame(path, source, secs, fx)
 }
 
+/// 与旧版正方形代理分开，避免升级后继续使用变形的画面。
+pub(crate) fn proxy_path(asset_id: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("veditor-media-cache/proxy_v2_{asset_id}.mp4"))
+}
+
 /// 代理解析:代理存在 → 返回其路径;否则触发懒生成并回退原片。
 fn resolve_proxy_source(app: &tauri::AppHandle, asset_id: &str, original: &str) -> Option<String> {
-    let proxy = std::env::temp_dir().join(format!("veditor-media-cache/proxy_{asset_id}.mp4"));
+    let proxy = proxy_path(asset_id);
     if proxy.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         Some(proxy.to_string_lossy().into_owned())
     } else {
@@ -125,7 +129,7 @@ pub(crate) fn render_preview_frame(
     secs: f64,
     fx: PreviewFx,
 ) -> SeekResult {
-    let dir = std::env::temp_dir().join("veditor-render-cache/asset");
+    let dir = std::env::temp_dir().join("veditor-render-cache/asset-v2");
     let _ = std::fs::create_dir_all(&dir);
     // 文件名含路径哈希 + fx 签名:多层同刻并行写互不覆盖,fx 变化不串缓存
     let path_hash = {
@@ -189,7 +193,7 @@ pub(crate) fn render_preview_frame(
                 "-y",
                 "-nostdin",
                 "-ss",
-                &format!("{source:.3}"),
+                &format!("{:.6}", (source * 1_000_000.).floor() / 1_000_000.),
                 "-i",
                 &source_path,
                 "-frames:v",
@@ -329,7 +333,7 @@ fn spawn_lazy_proxy(app: tauri::AppHandle, asset_id: String, source: String) {
     std::thread::spawn(move || {
         // 串行:一次只转码一个代理(后台线程,不占 tokio worker)
         let gen = GEN_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
-        let out = std::env::temp_dir().join(format!("veditor-media-cache/proxy_{asset_id}.mp4"));
+        let out = proxy_path(&asset_id);
         let spec = veditor_media::ProxySpec {
             source: PathBuf::from(&source),
             out_path: out,
@@ -392,6 +396,9 @@ pub(crate) fn delete_asset_file(
             return Err("素材不存在".into());
         };
         let p = a.path.clone();
+        if crate::examples::is_shared_source(std::path::Path::new(&p)) {
+            return Err("这是内置示例的共享素材，请使用「移出工程」".into());
+        }
         inner.exec(Box::new(veditor_core::RemoveAsset::new(asset_id)));
         p
     };
@@ -405,16 +412,19 @@ pub(crate) fn delete_asset_file(
     }
 }
 
+/// 文件对话框、素材库、目录扫描和 Agent 读取同一份扩展名清单。
+pub(crate) static MEDIA_EXTS: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| {
+        let groups: std::collections::BTreeMap<&str, Vec<&str>> =
+            serde_json::from_str(include_str!("../../src/mediaExtensions.json"))
+                .expect("invalid media extensions");
+        groups.into_values().flatten().collect()
+    });
+
 /// 扫描目录下的媒体文件(递归,上限 200 个)—— 文件夹批量导入用。
 /// 覆盖音频/视频/图片(与"导入"文件对话框一致的媒体语义)。
 #[tauri::command(async)]
 pub(crate) fn scan_media_dir(dir: String) -> Result<Vec<String>, String> {
-    const MEDIA_EXTS: [&str; 22] = [
-        "mp3", "wav", "aac", "ogg", "flac", "m4a", "opus", //
-        "mp4", "mov", "mkv", "webm", "avi", "m4v", //
-        "png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", //
-        "srt", "ass",
-    ];
     let root = PathBuf::from(&dir);
     if !root.is_dir() {
         return Err("不是目录".into());
@@ -426,8 +436,14 @@ pub(crate) fn scan_media_dir(dir: String) -> Result<Vec<String>, String> {
             continue;
         };
         for entry in rd.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            if kind.is_dir() {
                 stack.push(p);
                 continue;
             }
@@ -490,6 +506,9 @@ pub(crate) fn import_media(
         });
     }
     let info = veditor_media::probe(&PathBuf::from(&path)).map_err(|e| e.to_string())?;
+    if info.video().is_none() && info.audio().is_none() {
+        return Err("找不到可用的视频或音频流，请检查素材格式".into());
+    }
     let asset = Asset {
         id: format!("a{}", uuid_of(&path)),
         path: path.clone(),
@@ -543,7 +562,7 @@ pub(crate) fn make_proxy(
     asset_id: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let out = std::env::temp_dir().join(format!("veditor-media-cache/proxy_{asset_id}.mp4"));
+    let out = proxy_path(&asset_id);
     let spec = veditor_media::ProxySpec {
         source: PathBuf::from(&path),
         out_path: out,
@@ -567,64 +586,6 @@ pub(crate) fn tag_asset(asset_id: String, tag: String, state: State<'_, AppState
     let mut inner = state.inner.lock().unwrap();
     inner.exec(Box::new(TagAsset::add(asset_id, tag)));
     true
-}
-
-#[tauri::command(async)]
-pub(crate) fn remove_silence(path: String, state: State<'_, AppState>) -> Result<usize, String> {
-    let mut sil = veditor_ai::SilenceSegments::default();
-    let segs = sil
-        .transcribe(&PathBuf::from(&path))
-        .map_err(|e| e.to_string())?;
-    let mut inner = state.inner.lock().unwrap();
-    let tps = inner.doc.timebase.num / inner.doc.timebase.den.max(1);
-    let vt = inner
-        .doc
-        .tracks
-        .iter()
-        .rfind(|t| t.kind == TrackKind::Video && !t.hidden)
-        .map(|t| t.id.clone());
-    let Some(vt) = vt else {
-        return Err("无视频轨".into());
-    };
-    // 有声段 -> 新片段集合(引用同一素材区间,时间轴顺序排布)
-    let asset_id = inner
-        .doc
-        .clips
-        .iter()
-        .find(|c| c.track_id == vt)
-        .map(|c| c.asset.asset_id.clone())
-        .ok_or("视频轨无片段")?;
-    let mut clips = Vec::new();
-    let mut cursor = 0i64;
-    for s in &segs {
-        let start = (s.start_secs * tps as f64).round() as i64;
-        let end = (s.end_secs * tps as f64).round() as i64;
-        clips.push(veditor_core::Clip {
-            id: format!("rs{}", clips.len()),
-            track_id: vt.clone(),
-            start: cursor,
-            duration: end - start,
-            asset: veditor_core::AssetRef {
-                asset_id: asset_id.clone(),
-                source_in: s.start_secs,
-                source_out: s.end_secs,
-            },
-            speed: 1.0,
-            volume: 1.0,
-            muted: false,
-            lane: None,
-            fx: Default::default(),
-            text: None,
-        });
-        cursor += end - start;
-    }
-    let n = clips.len();
-    // 替换该轨全部片段
-    inner.doc.clips.retain(|c| c.track_id != vt);
-    for c in clips {
-        inner.exec(Box::new(AddClip { clip: c }));
-    }
-    Ok(n)
 }
 
 #[tauri::command(async)]
@@ -657,6 +618,76 @@ pub(crate) fn set_asset_meta(
     state: State<'_, AppState>,
 ) -> bool {
     let mut inner = state.inner.lock().unwrap();
+    if !inner.doc.assets.iter().any(|a| a.id == asset_id) {
+        return false;
+    }
     inner.exec(Box::new(SetAssetMeta::new(asset_id, name, tags)));
     true
+}
+
+#[test]
+fn preview_proxy_keeps_landscape_and_portrait_pixels() {
+    let dir = std::env::temp_dir().join(format!("mircut-preview-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (size, ratio) in [("640x360", 16.0 / 9.0), ("360x640", 9.0 / 16.0)] {
+        let source = dir.join(format!("{size}.mp4"));
+        assert!(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size={size}:rate=30:duration=0.2"))
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        let proxy = veditor_media::make_proxy(&veditor_media::ProxySpec {
+            source: source.clone(),
+            out_path: dir.join(format!("proxy-{size}.mp4")),
+            max_edge: 320,
+        })
+        .unwrap();
+        let frame = render_preview_frame(
+            source.to_string_lossy().into_owned(),
+            proxy.to_string_lossy().into_owned(),
+            5. / 30.,
+            PreviewFx::default(),
+        );
+        let jpeg = PathBuf::from(frame.jpeg_path.expect("代理片尾应可读"));
+        let info = veditor_media::probe(&jpeg).unwrap();
+        let stream = info.video().unwrap();
+        let actual = stream.width.unwrap() as f64 / stream.height.unwrap() as f64;
+        assert!(
+            (actual - ratio).abs() < 0.01,
+            "{size} preview ratio {actual}"
+        );
+        for file in [source, proxy, jpeg] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn folder_scan_recognizes_camera_formats_and_ignores_unrelated_files() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("mircut-scan-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let nested = root.join("camera");
+    std::fs::create_dir(&nested).unwrap();
+    for name in [
+        "take.MXF",
+        "video.MtS",
+        "episode.m2ts",
+        "record.ts",
+        "movie.rmvb",
+        "music.AIFF",
+        "notes.json",
+    ] {
+        std::fs::write(nested.join(name), []).unwrap();
+    }
+    let found = scan_media_dir(root.to_string_lossy().into_owned()).unwrap();
+    assert_eq!(found.len(), 6);
+    assert!(found.iter().all(|p| !p.ends_with(".json")));
+    std::fs::remove_dir_all(root).unwrap();
 }

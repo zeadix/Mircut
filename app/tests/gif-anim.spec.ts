@@ -2,7 +2,7 @@ import { test, expect } from "@playwright/test";
 
 /**
  * GIF 动画素材回归(mock a4 = 2s 多帧 GIF):
- * - 拖入(双击)轨道 → 视频语义块(非定格:speed=1、v 前缀、独立图层轨)
+ * - 拖入(双击)轨道 → 视频语义块(非定格:speed=1、v 前缀、追加至主轨)
  * - 选中 GIF 块 → 属性面板变速可调(播放速率)
  */
 test("GIF 动画:上轨为视频语义块,属性面板可调播放速率", async ({ page }) => {
@@ -30,13 +30,10 @@ test("GIF 动画:上轨为视频语义块,属性面板可调播放速率", async
   await page.keyboard.press("m");
   await page.waitForTimeout(500);
 
-  // 滚动时间轴到 GIF 块所在轨,单击选中 → 属性面板变速可调
-  await page.locator(".timeline-wrap").evaluate((el) => { el.scrollTop = 120; });
-  await page.waitForTimeout(200);
+  // 追加的 GIF 在主轨，移动到 6s 后选中片段中部。
+  await expect(page.locator(".tl-tc")).toContainText("00:08.00");
   const canvas = page.locator('[data-veditor-drop="timeline"] canvas').first();
-  const cb = (await canvas.boundingBox())!;
-  await page.mouse.click(cb.x + 100, cb.y + 110);
-  await page.waitForTimeout(300);
+  await canvas.click({position:{x:105, y:57}});
   const rightAside = page.locator("aside").last();
   await rightAside.getByRole("tab", { name: "速度" }).click(); // 变速在「速度」标签页
   const speedInput = rightAside.locator("input[title*='静态变速倍率']");

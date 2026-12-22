@@ -7,7 +7,7 @@ import { test, expect } from "@playwright/test";
  * 禁用行带 data-disabled="1",分组标题 data-group):
  * - 编码器按版权分组:免版税(AV1×2/VP9)/ 通用(H.264)/ 需注意授权(H.265)
  * - 硬件加速组(NVENC)可选;试编失败组(本机不可用)置灰
- * - 容器五项(含 GIF);WebM 与 H.264 组合被禁用
+ * - 输出格式与兼容编码器联动
  * - 一键免版税预设;GIF 选中后编码器禁用;仅音频导出入口
  * - 队列入队后 mock 导出完成
  */
@@ -16,6 +16,7 @@ test("导出弹窗:编码器分组/格式/质量 UI", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator(".asset-card").first()).toBeVisible();
   await page.getByRole("button", { name: "导出", exact: true }).click();
+  await page.getByText("高级设置", { exact: true }).click();
   await expect(page.getByText("导出队列")).toBeVisible();
 
   // 编码器下拉:软编组含 H.265/AV1×2/VP9(按 value 精确断言,避免匹配"不可用"项)
@@ -41,8 +42,7 @@ test("导出弹窗:编码器分组/格式/质量 UI", async ({ page }) => {
   await expect(encPopup.locator("[data-value='libx264']")).not.toHaveAttribute("data-disabled", "1");
   await expect(encPopup.locator("[data-value='libvpx-vp9']")).toHaveAttribute("data-disabled", "1");
 
-  // 容器下拉:五项(含 GIF)。真实用户路径:先选 WebM 兼容编码器(SVT-AV1,
-  // 自定义下拉尊重禁用行,不再像 selectOption 那样绕过),再切 WebM
+  // 用户已选兼容的 AV1 时切换 WebM 保留既有选择。
   const fmtBtn = page.locator("button[data-select='export-format']");
   await page.keyboard.press("Escape"); // 先关编码器弹层(展开时遮挡容器触发器)
   await encBtn.click();
@@ -50,7 +50,7 @@ test("导出弹窗:编码器分组/格式/质量 UI", async ({ page }) => {
   await expect(encBtn).toHaveAttribute("data-value", "libsvtav1");
   await fmtBtn.click();
   const fmtPopup = page.locator("[data-select-popup='export-format']");
-  for (const v of ["mp4", "mkv", "webm", "mov", "gif"]) {
+  for (const v of ["mp4", "mkv", "webm", "mov", "m4v", "avi", "flv", "ts", "m2ts", "mpg", "wmv", "3gp", "gif"]) {
     await expect(fmtPopup.locator(`[data-value='${v}']`)).toHaveCount(1);
   }
   await fmtPopup.locator("[data-value='webm']").click();
@@ -63,7 +63,7 @@ test("导出弹窗:编码器分组/格式/质量 UI", async ({ page }) => {
       const inputs = await page.evaluate(() =>
         [...document.querySelectorAll("input:not([type='range'])")].map((x) => x.value)
       );
-      return inputs.find((v) => v.startsWith("/tmp/veditor-export")) ?? "";
+      return inputs.find((v) => v.startsWith("/tmp/MirCut-")) ?? "";
     })
     .toContain(".webm");
 
@@ -76,6 +76,7 @@ test("一键免版税:切 WebM + 免版税编码 + 扩展名联动", async ({ pa
   await page.goto("/");
   await expect(page.locator(".asset-card").first()).toBeVisible();
   await page.getByRole("button", { name: "导出", exact: true }).click();
+  await page.getByText("高级设置", { exact: true }).click();
   await expect(page.getByText("导出队列")).toBeVisible();
 
   await page.getByRole("button", { name: "免版税", exact: true }).click();
@@ -88,7 +89,7 @@ test("一键免版税:切 WebM + 免版税编码 + 扩展名联动", async ({ pa
       const inputs = await page.evaluate(() =>
         [...document.querySelectorAll("input:not([type='range'])")].map((x) => x.value)
       );
-      return inputs.find((v) => v.startsWith("/tmp/veditor-export")) ?? "";
+      return inputs.find((v) => v.startsWith("/tmp/MirCut-")) ?? "";
     })
     .toContain(".webm");
 });
@@ -97,6 +98,7 @@ test("GIF 容器:选中后编码器禁用,入队完成", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator(".asset-card").first()).toBeVisible();
   await page.getByRole("button", { name: "导出", exact: true }).click();
+  await page.getByText("高级设置", { exact: true }).click();
   await expect(page.getByText("导出队列")).toBeVisible();
 
   const fmtBtn = page.locator("button[data-select='export-format']");
@@ -115,6 +117,7 @@ test("仅音频导出:入队完成", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator(".asset-card").first()).toBeVisible();
   await page.getByRole("button", { name: "导出", exact: true }).click();
+  await page.getByText("高级设置", { exact: true }).click();
   await expect(page.getByText("导出队列")).toBeVisible();
 
   // mock 初始文档带音频块:直接入队(默认 MP3)
@@ -132,6 +135,7 @@ test("导出队列:选择 H.265 + MKV 后入队完成", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator(".asset-card").first()).toBeVisible();
   await page.getByRole("button", { name: "导出", exact: true }).click();
+  await page.getByText("高级设置", { exact: true }).click();
   await expect(page.getByText("导出队列")).toBeVisible();
 
   // 选 H.265 + MKV
@@ -144,4 +148,35 @@ test("导出队列:选择 H.265 + MKV 后入队完成", async ({ page }) => {
 
   await page.getByRole("button", { name: "加入队列", exact: true }).click();
   await expect(page.locator("text=完成").first()).toBeVisible({ timeout: 5000 });
+});
+
+test("小窗口直接选择视频格式，自动换编码器和后缀，键盘可复核", async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 640 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "导出", exact: true }).click();
+  const dialog = page.getByRole("dialog", {name: "导出视频"});
+  const format = dialog.locator("[data-select='export-format']");
+  const encoder = dialog.locator("[data-select='export-encoder']");
+  const file = dialog.locator("input.ti");
+  await expect(format).toBeInViewport();
+  await file.fill("C:\\Video.v2\\out.mp4");
+  await format.focus();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(format).toHaveAttribute("data-value", "mkv");
+  await expect(file).toHaveValue("C:\\Video.v2\\out.mkv");
+  await dialog.getByText("高级设置", { exact: true }).click();
+  for (const [ext, codec] of [
+    ["webm", "libvpx-vp9"], ["avi", "mpeg4"], ["mpg", "mpeg2video"],
+    ["wmv", "wmv2"], ["m2ts", "libx264"], ["flv", "libx264"], ["mp4", "libx264"],
+  ]) {
+    await format.click();
+    await page.locator("[data-select-popup='export-format'] [data-value='" + ext + "']").click();
+    await expect(encoder).toHaveAttribute("data-value", codec);
+    await expect(file).toHaveValue("C:\\Video.v2\\out." + ext);
+  }
+  await file.fill("C:\\Video.v2\\out.avi");
+  await dialog.getByRole("button",{name: "加入队列", exact: true}).click();
+  await expect(dialog.getByRole("alert")).toContainText(".mp4");
 });

@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use veditor_core::{Document, TrackKind};
 
+mod formats;
+pub use formats::{output_format, validate_format, OutputFormat, FORMATS};
+
 /// 导出参数。
 #[derive(Debug, Clone)]
 pub struct ExportParams {
@@ -25,7 +28,7 @@ pub struct ExportParams {
     pub audio_bitrate: String,
     /// 响度标准化(EBU R128 loudnorm,-14 LUFS 对标流媒体)。
     pub loudness_normalize: bool,
-    /// 容器格式(mp4/mkv/webm/mov/gif/wav/flac/ogg/mp3/m4a);None = 从输出扩展名推断。
+    /// 容器格式见 formats.json，省略时根据输出扩展名推断。
     pub format: Option<String>,
     /// 仅音频导出(跳过全部视频链;容器用音频格式 wav/flac/ogg/mp3/m4a)。
     pub audio_only: bool,
@@ -94,11 +97,14 @@ pub enum EncoderFamily {
     Qsv,
     Vaapi,
     Amf,
+    MpegQuantizer,
 }
 
 /// vcodec 名 -> 编码器家族。
 pub fn encoder_family(vcodec: &str) -> EncoderFamily {
-    if vcodec.ends_with("nvenc") {
+    if matches!(vcodec, "mpeg4" | "mpeg2video" | "wmv2") {
+        EncoderFamily::MpegQuantizer
+    } else if vcodec.ends_with("nvenc") {
         EncoderFamily::Nvenc
     } else if vcodec.ends_with("qsv") {
         EncoderFamily::Qsv
@@ -125,58 +131,13 @@ pub fn quality_to_value(quality: u32) -> u32 {
     (34.3 - 0.286 * q).round().clamp(14.0, 32.0) as u32
 }
 
-/// 容器兼容性:非法组合返回 Err(UI 据此禁用 + Tauri 层拦截)。
-pub fn validate_format(vcodec: &str, format: &str) -> Result<(), String> {
-    let family = encoder_family(vcodec);
-    match format {
-        "webm" => {
-            // AV1 两条软编路径(SVT/libaom)与 VP9 均可入 WebM;
-            // 漏掉 Aom 曾导致一键免版税(libaom + WebM)被误拒
-            if matches!(
-                family,
-                EncoderFamily::Vp9 | EncoderFamily::SvtAv1 | EncoderFamily::Aom
-            ) {
-                Ok(())
-            } else {
-                Err("WebM 容器仅支持 VP9/AV1 编码".into())
-            }
-        }
-        "mp4" | "mov" => match family {
-            EncoderFamily::Vp9 => Err(format!("{format} 容器不支持 VP9 编码(请用 MKV/WebM)")),
-            _ => Ok(()),
-        },
-        // GIF 动图:内置编码器(vcodec 忽略),无音频
-        "gif" => Ok(()),
-        // 仅音频容器:无视频编码概念
-        "wav" | "flac" | "ogg" | "mp3" | "m4a" => Ok(()),
-        "mkv" => Ok(()),
-        other => Err(format!("未知容器格式: {other}")),
-    }
-}
-
-/// 从输出扩展名推断容器(显式 format 优先)。
-fn resolve_format(params: &ExportParams) -> String {
-    if let Some(f) = &params.format {
-        return f.clone();
-    }
-    match params
-        .out_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
+/// 显式格式优先，兼容旧调用方使用无扩展名的临时文件。
+fn resolve_format(params: &ExportParams) -> &'static str {
+    let ext = params
+        .format
         .as_deref()
-    {
-        Some("mkv") => "mkv".into(),
-        Some("webm") => "webm".into(),
-        Some("mov") => "mov".into(),
-        Some("gif") => "gif".into(),
-        Some("wav") => "wav".into(),
-        Some("flac") => "flac".into(),
-        Some("ogg") => "ogg".into(),
-        Some("mp3") => "mp3".into(),
-        Some("m4a") => "m4a".into(),
-        _ => "mp4".into(),
-    }
+        .or_else(|| params.out_path.extension()?.to_str());
+    ext.and_then(output_format).map_or("mp4", |f| f.ext)
 }
 
 /// 平台导出预设(规格 2.8 P1)。
@@ -306,6 +267,24 @@ fn lerp_expr(p0: &(f64, f64), p1: &(f64, f64)) -> String {
         return format!("{v0:.4}");
     }
     format!("{v0:.4}+({:.4})*(t-{:.4})/{:.4}", v1 - v0, t0, t1 - t0)
+}
+
+// 二分展开，避免长轨迹超过 FFmpeg 表达式的嵌套深度。
+fn follow_expr(points: &[(f64, f64)], time: &str) -> String {
+    if let [(a, x), (b, y)] = points {
+        return format!(
+            "{x:.8}+({:.8})*clip((({time})-{a:.8})/{:.8},0,1)",
+            y - x,
+            (b - a).max(1e-8)
+        );
+    }
+    let mid = points.len() / 2;
+    format!(
+        "if(lt({time},{:.8}),{},{})",
+        points[mid].0,
+        follow_expr(&points[..=mid], time),
+        follow_expr(&points[mid..], time)
+    )
 }
 
 /// 折线 -> 嵌套 if 表达式(t 早于首点钳制到首值,晚于末点保持末值)。
@@ -567,6 +546,31 @@ struct InputRef {
     seek: f64,
 }
 
+/// 与画布一样，先等比放入片段矩形，再截取画布可见区域。
+/// pad 的尺寸不能小于输入，且负偏移会被 FFmpeg 自动居中。
+fn frame_rect_filter(rect: veditor_core::FxRect, width: u32, height: u32) -> String {
+    let axis = |center: f64, size: f64, canvas: u32| {
+        // yuv420 的尺寸及起点按偶数像素对齐。完全出画时只保留黑底。
+        let extent = canvas as i64;
+        let len = ((size * extent as f64 / 2.).round() as i64).clamp(1, extent * 2) * 2;
+        let start = ((center * extent as f64 - len as f64 / 2.) / 2.).round() as i64;
+        let offset = start.clamp(-len / 2, extent / 2) * 2;
+        let crop = (-offset).max(0);
+        let pad = offset.max(0);
+        (len, (len + pad).max(extent + crop), pad, crop)
+    };
+    let (rw, pw, px, cx) = axis(rect.x, rect.w, width);
+    let (rh, ph, py, cy) = axis(rect.y, rect.h, height);
+    let fit = if rect.stretch {
+        ""
+    } else {
+        ":force_original_aspect_ratio=decrease:force_divisible_by=2"
+    };
+    format!(
+        "scale={rw}:{rh}{fit},pad={pw}:{ph}:{px}+({rw}-iw)/2:{py}+({rh}-ih)/2,crop={width}:{height}:{cx}:{cy}"
+    )
+}
+
 /// 单片段视频链(trim/变速/缩放/特效/不透明度/旋转 -> label)。
 /// 供主轨静态链与变速分段复用;cmd_tag 用于 sendcmd 命令文件命名。
 fn build_video_chain(
@@ -585,6 +589,7 @@ fn build_video_chain(
 struct ChainMode {
     /// 输出流起点平移到的 时间轴秒。
     tl_start: f64,
+    overlay: bool,
     /// 转场淡入秒数(fade=t=in alpha=1)。
     fade_in: Option<f64>,
 }
@@ -601,11 +606,16 @@ fn build_video_chain_ex(
     let src = format!("[{}:v]", input.idx);
     let label_owned = label.to_string();
     let label = &label_owned;
-    let mut chain = format!(
-        "{src}trim=start={:.3}:duration={:.3},setpts=PTS-STARTPTS",
-        (c.asset.source_in - input.seek).max(0.0),
-        c.source_span_secs(&doc.timebase)
-    );
+    let start = (c.asset.source_in - input.seek).max(0.0);
+    let mut chain = if c.speed.abs() < 1e-3 {
+        // duration=0 会丢弃唯一一帧，先选出首帧再定格。
+        format!("{src}trim=start={start:.6},trim=end_frame=1,setpts=PTS-STARTPTS")
+    } else {
+        format!(
+            "{src}trim=start={start:.3}:duration={:.3},setpts=PTS-STARTPTS",
+            c.source_span_secs(&doc.timebase)
+        )
+    };
     // 定格片段(speed == 0):单帧后 tpad 克隆
     if c.speed.abs() < 1e-3 {
         let freeze_secs = doc.timebase.secs(c.duration);
@@ -630,36 +640,36 @@ fn build_video_chain_ex(
         ));
     }
     // 宽高比保持缩放(黑边填充)
-    let scale = format!(
-        "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2",
-        params.width, params.height, params.width, params.height
-    );
+    let (w, h) = (params.width, params.height);
+    let scale = if let Some(rect) = c.fx.rect {
+        frame_rect_filter(rect, w, h)
+    } else if let Some(anchor) = c.fx.fill_anchor.filter(|v| v.is_finite()) {
+        let pos = anchor.clamp(0., 1.);
+        let path = &c.fx.follow_path;
+        let position = if (2..=48).contains(&path.len()) {
+            let time = format!(
+                "{:.8}+(t-{:.8})*{:.8}",
+                c.asset.source_in, mode.tl_start, c.speed
+            );
+            let x = follow_expr(&path.iter().map(|p| (p.0, p.1)).collect::<Vec<_>>(), &time);
+            let y = follow_expr(&path.iter().map(|p| (p.0, p.2)).collect::<Vec<_>>(), &time);
+            format!("x='clip(iw*({x})-ow/2,0,iw-ow)':y='clip(ih*({y})-oh/2,0,ih-oh)'")
+        } else {
+            format!("(iw-ow)*{pos:.6}:(ih-oh)*{pos:.6}")
+        };
+        format!("scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={w}:{h}:{position}")
+    } else {
+        format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+        )
+    };
     chain.push_str(&format!(",{scale},fps={}", params.fps));
-    // 画面矩形(画中画):缩到 rect 尺寸并放到 rect 位置,其余黑。
-    // rect 非默认(不满屏)或 stretch 时替换上面的全屏 pad 定位。
-    if let Some(rect) = c.fx.rect {
-        let non_default = (rect.w - 1.0).abs() > 1e-3
-            || (rect.h - 1.0).abs() > 1e-3
-            || (rect.x - 0.5).abs() > 1e-3
-            || (rect.y - 0.5).abs() > 1e-3;
-        if non_default || rect.stretch {
-            let rw = (rect.w * params.width as f64).round().max(2.0) as u32;
-            let rh = (rect.h * params.height as f64).round().max(2.0) as u32;
-            let rx = ((rect.x - rect.w / 2.0) * params.width as f64).round() as i32;
-            let ry = ((rect.y - rect.h / 2.0) * params.height as f64).round() as i32;
-            if rect.stretch {
-                // 全屏平铺:强行缩放到 rect 宽高(不保比例,四边对齐)
-                chain.push_str(&format!(
-                    ",scale={rw}:{rh},pad={}:{}:{rx}:{ry}",
-                    params.width, params.height
-                ));
-            } else {
-                chain.push_str(&format!(
-                    ",scale={rw}:{rh}:force_original_aspect_ratio=decrease,pad={}:{}:{rx}:{ry}",
-                    params.width, params.height
-                ));
-            }
-        }
+    // 共用输入的多个 trim 分支可能收到不同的 EOF 时间戳，fps 会补出多余尾帧。
+    // 在 concat 前按工程剪点限制每段帧数，防止卡点逐段漂移。
+    if !mode.overlay {
+        let frame = |tick| (doc.timebase.secs(tick) * params.fps as f64).round() as i64;
+        let count = (frame(c.start + c.duration) - frame(c.start)).max(1);
+        chain.push_str(&format!(",trim=end_frame={count}"));
     }
     // 蒙版(矩形:裁剪区域 + pad 黑边放回原位;线性蒙版 MVP 暂不导出)
     if let Some(mask) = &c.fx.mask {
@@ -887,6 +897,56 @@ fn audio_trim_start(doc: &Document, c: &veditor_core::Clip) -> f64 {
     (c.asset.source_in - a_pre + (-a_offset).max(0.0)).max(0.0)
 }
 
+// 与 AudioBus 一致的旁白降音包络。相距 0.4 秒内的句子合并以免音量抽动。
+fn narration(doc: &Document) -> Vec<(f64, f64)> {
+    let mut spans: Vec<_> = doc
+        .clips
+        .iter()
+        .filter(|c| {
+            c.lane == Some(veditor_core::Lane::Audio)
+                && !c.muted
+                && c.volume > 0.
+                && doc
+                    .track(&c.track_id)
+                    .is_some_and(|t| t.audio_on && !t.muted)
+                && doc
+                    .asset(&c.asset.asset_id)
+                    .is_some_and(|a| a.tags.iter().any(|t| t == "字幕配音"))
+        })
+        .collect();
+    spans.sort_by_key(|c| c.start);
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for c in spans {
+        let (start, end) = (doc.timebase.secs(c.start), doc.timebase.secs(c.end()));
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 + 0.4 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+fn duck_chain(
+    spans: &[(f64, f64)],
+    clip: &veditor_core::Clip,
+    origin: f64,
+    duration: f64,
+) -> String {
+    if !clip.fx.duck_voice {
+        return String::new();
+    }
+    let mut out = String::new();
+    for &(s, e) in spans {
+        if e + 0.25 < origin || s - 0.15 > origin + duration {
+            continue;
+        }
+        out.push_str(&format!(",volume='0.25+0.75*clip(max(({:.6}-t)/0.15,(t-({:.6}))/0.25),0,1)':eval=frame:enable='between(t,{:.6},{:.6})'",s-origin,e-origin,s-origin-0.15,e-origin+0.25));
+    }
+    out
+}
+
 /// 输入策略(A1 输入定位 + A2 共用输入):每个消费片段一个 `-ss seek -i`,
 /// 裁剪由链内 `trim=start=目标−seek` 完成(seek = 该片段各链最小 trim 起点)。
 /// 相同 (路径, seek) 的视频/音频半区合并共用一个输入 —— 视频流 [N:v] 与
@@ -910,16 +970,21 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
     let video_track = if params.audio_only {
         None
     } else {
-        video_tracks
-            .iter()
-            .rev()
-            .find(|vt| !doc.clips_on_lane(vt, veditor_core::Lane::Video).is_empty())
-            .cloned()
+        doc.main_picture_track().map(|t| t.id.clone()).or_else(|| {
+            // 纯文字工程仍需黑底合成。
+            video_tracks
+                .iter()
+                .rev()
+                .find(|vt| !doc.clips_on_lane(vt, veditor_core::Lane::Video).is_empty())
+                .cloned()
+        })
     };
     // 音频轨:所有轨
     // audio_on=false 时该轨音频块不参与混音(含 File 轨音频块)
     // GIF 动图无音频:音频轨清空,音频链(amix)不编译(悬空输出会导致整图失败)
-    let is_gif = resolve_format(params) == "gif" && !params.audio_only;
+    let format = resolve_format(params);
+    let profile = output_format(format).expect("resolved format");
+    let is_gif = format == "gif" && !params.audio_only;
     let audio_tracks: Vec<String> = if is_gif {
         Vec::new()
     } else {
@@ -1041,6 +1106,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                         let mut sc = (**c).clone();
                         sc.asset.source_in = c.asset.source_in + seg.src_start;
                         sc.asset.source_out = c.asset.source_in + seg.src_end;
+                        sc.start += seg.t_start;
                         sc.duration = seg.ticks;
                         sc.speed = seg.speed;
                         sc.fx.speed = Default::default();
@@ -1145,11 +1211,36 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                 || clips.iter().any(|c| clip_has_motion_anim(c));
             if !use_overlay {
                 let mut combined = chain_parts.join(";");
-                let inputs: String = (0..clips.len())
-                    .map(|i| format!("[v{i}]"))
-                    .collect::<Vec<_>>()
-                    .join("");
-                combined.push_str(&format!(";{inputs}concat=n={}:v=1:a=0[vcat]", clips.len()));
+                // concat 会忽略源片段的绝对位置。按输出帧边界补黑，保留首部、镜头间和音频尾段。
+                let mut inputs = Vec::new();
+                let mut cursor = 0;
+                let end = doc
+                    .clips
+                    .iter()
+                    .map(|c| c.start + c.duration)
+                    .max()
+                    .unwrap_or(0);
+                let frame = |tick| (doc.timebase.secs(tick) * params.fps as f64).round() as i64;
+                for i in 0..=clips.len() {
+                    let next = clips.get(i).map_or(end, |c| c.start);
+                    let gap = frame(next) - frame(cursor);
+                    if gap > 0 {
+                        combined.push_str(&format!(
+                            ";color=c=black:s={}x{}:r={},trim=end_frame={gap},setsar=1[gap{i}]",
+                            params.width, params.height, params.fps
+                        ));
+                        inputs.push(format!("[gap{i}]"));
+                    }
+                    if let Some(c) = clips.get(i) {
+                        inputs.push(format!("[v{i}]"));
+                        cursor = c.start + c.duration;
+                    }
+                }
+                combined.push_str(&format!(
+                    ";{}concat=n={}:v=1:a=0[vcat]",
+                    inputs.concat(),
+                    inputs.len()
+                ));
                 filters.push(combined);
             } else {
                 // 转场合成(总长不变,与预览/时间轴同构):
@@ -1182,10 +1273,10 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                                 .map(|c| doc.timebase.secs(c.start + c.duration)),
                         )
                         .fold(0.0_f64, f64::max);
-                    main_end.max(extra_end) + 0.1
+                    main_end.max(extra_end)
                 };
                 filters.push(format!(
-                    "color=c=black:s={}x{}:d={tl_total:.3}:r={}{}",
+                    "color=c=black:s={}x{}:d={tl_total:.9}:r={}{}",
                     params.width, params.height, params.fps, black
                 ));
                 let mut vcur = black.to_string();
@@ -1227,6 +1318,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                             let mut sp = (**c).clone();
                             sp.asset.source_in = c.asset.source_in + seg.src_start;
                             sp.asset.source_out = c.asset.source_in + seg.src_end;
+                            sp.start += seg.t_start;
                             sp.duration = seg.ticks;
                             sp.speed = seg.speed;
                             sp.fx.speed = Default::default();
@@ -1274,6 +1366,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                             &format!("cmd_tr{i}"),
                             &ChainMode {
                                 tl_start: tl_start - pre,
+                                overlay: true,
                                 fade_in,
                             },
                         ));
@@ -1355,7 +1448,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                             // D2:窗口起点应为片段时间轴位置(此前 0 依赖
                             // framesync 兜底,边界不严格)
                             filters.push(format!(
-                                "{vcur}{flabel}{ov_pos}:format=auto:enable='between(t,{tl_start:.3},{end:.3})'{out_label}"
+                                "{vcur}{flabel}{ov_pos}:format=auto:enable='gte(t,{tl_start:.9})*lt(t,{end:.9})'{out_label}"
                             ));
                             vcur = out_label;
                             ov_n += 1;
@@ -1365,7 +1458,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                     // 普通片段(或前借不足的转场右段):直接 overlay
                     let out_label = format!("[vtr{i}]");
                     filters.push(format!(
-                        "{vcur}{vlabel}{ov_pos}:format=auto:enable='between(t,{tl_start:.3},{end:.3})'{out_label}"
+                        "{vcur}{vlabel}{ov_pos}:format=auto:enable='gte(t,{tl_start:.9})*lt(t,{end:.9})'{out_label}"
                     ));
                     vcur = out_label;
                     ov_n += 1;
@@ -1645,6 +1738,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
     }
 
     // 音频:各轨片段 trim 后 concat,再 amix
+    let voice_spans = narration(doc);
     let mut audio_labels: Vec<String> = Vec::new();
     for (ti, at) in audio_tracks.iter().enumerate() {
         let clips = doc.clips_on_lane(at, veditor_core::Lane::Audio);
@@ -1747,9 +1841,9 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                 if !c.muted && !track_muted && !vk.is_empty() {
                     let e = anim_expr(&c.fx.volume, &doc.timebase, 0.0)
                         .unwrap_or_else(|| format!("{vol:.3}"));
-                    chain.push_str(&format!(",volume='{e}':eval=frame{label}"));
+                    chain.push_str(&format!(",volume='{e}':eval=frame"));
                 } else {
-                    chain.push_str(&format!(",volume={vol:.3}{label}"));
+                    chain.push_str(&format!(",volume={vol:.3}"));
                 }
                 // 定位:adelay 到 (start - pre + max(0, offset))
                 let need_delay_ms =
@@ -1757,6 +1851,12 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                 if need_delay_ms > 1 {
                     chain.push_str(&format!(",adelay={need_delay_ms}:all=1"));
                 }
+                chain.push_str(&duck_chain(
+                    &voice_spans,
+                    c,
+                    0.,
+                    doc.timebase.secs(c.end()) + a_offset.max(0.),
+                ));
                 chain.push_str(&label);
                 filters.push(chain);
                 audio_labels.push(label);
@@ -1801,6 +1901,12 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
             }
             // 音量:关键帧(>=1 帧)用 eval=frame 表达式。atempo 之后 t = 片段本地
             // 时间轴秒,与关键帧时间基准一致(atempo 被夹取 0.5-2.0 时有偏差)。
+            chain.push_str(&duck_chain(
+                &voice_spans,
+                c,
+                0.,
+                doc.timebase.secs(c.end()) + a_offset.max(0.),
+            ));
             let vkfs = &c.fx.volume.keyframes;
             if !c.muted && !track_muted && !vkfs.is_empty() {
                 let e = anim_expr(&c.fx.volume, &doc.timebase, 0.0)
@@ -1991,9 +2097,17 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
                 let border = style.outline.as_deref().unwrap_or("black");
                 let sep = if first { "" } else { "," };
                 first = false;
-                let pos_y = style.pos_y.clamp(0.0, 100.0);
+                let pos_y = style.pos_y.clamp(0.0, 100.0) / 100.0;
+                let family = if cfg!(target_os = "windows") {
+                    "Microsoft YaHei"
+                } else if cfg!(target_os = "macos") {
+                    "PingFang SC"
+                } else {
+                    "Noto Sans CJK SC"
+                };
+                let font = drawtext_font_opt(family, style.bold, false);
                 chain.push_str(&format!(
-                    "{sep}drawtext=text='{text}':fontcolor={color}:bordercolor={border}:borderw=2:fontsize={}:x=(w-text_w)/2:y=h*{pos_y:.4}-text_h:enable='between(t,{start:.3},{end:.3})'",
+                    "{sep}drawtext=text='{text}':fontcolor={color}:bordercolor={border}:borderw=2:fontsize={}{font}:expansion=none:x=(w-text_w)/2:y=h*{pos_y:.4}-text_h:enable='gte(t,{start:.3})*lt(t,{end:.3})'",
                     style.font_size
                 ));
             }
@@ -2253,7 +2367,7 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
     // 编码器 h264_vaapi 消费(软解+软滤镜合成,仅编码端加速);
     // 必须在 filter_complex 拼接前注入
     let use_vsub_pre = args.iter().any(|a| a == "__USE_VSUB__");
-    let vaapi_pre = params.vcodec.ends_with("vaapi") && !params.audio_only;
+    let vaapi_pre = params.vcodec.ends_with("vaapi") && !params.audio_only && !is_gif;
     if vaapi_pre {
         let src_label = if use_vsub_pre {
             "[vsub]".to_string()
@@ -2303,7 +2417,6 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
     } else {
         vout.clone()
     };
-    let format = resolve_format(params);
     if gif_map {
         // GIF:仅视频映射(调色板管线的输出),无音频
         args.push("-map".into());
@@ -2331,6 +2444,12 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
         args.extend(["-c:v".into(), params.vcodec.clone()]);
         let q = params.crf.to_string();
         match encoder_family(&params.vcodec) {
+            EncoderFamily::MpegQuantizer => {
+                args.extend([
+                    "-q:v".into(),
+                    params.crf.saturating_sub(12).clamp(2, 31).to_string(),
+                ]);
+            }
             // 软编:CRF 质量模式(vp9/aom 恒定质量需 -b:v 0)
             EncoderFamily::X264 | EncoderFamily::X265 | EncoderFamily::SvtAv1 => {
                 args.extend(["-crf".into(), q.clone()]);
@@ -2360,31 +2479,21 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
             }
         }
     }
-    // 音频编码:webm 容器必须 opus;仅音频导出按容器选免费/兼容编码;
-    // wav/flac 无损容器不写码率
-    let lossless_audio = matches!(format.as_str(), "wav" | "flac");
-    let acodec = if params.acodec != "aac" {
-        params.acodec.clone()
-    } else if format == "webm" {
-        "libopus".into()
-    } else if params.audio_only {
-        match format.as_str() {
-            "wav" => "pcm_s16le",
-            "flac" => "flac",
-            "ogg" => "libvorbis",
-            "mp3" => "libmp3lame",
-            "m4a" => "aac",
-            _ => "aac",
-        }
-        .into()
+    // 显式音频编码优先，默认根据所选容器配置。PCM 和 FLAC 不指定码率。
+    let acodec = if params.acodec == "aac" {
+        profile.audio
     } else {
-        params.acodec.clone()
+        &params.acodec
     };
+    let lossless_audio = acodec.starts_with("pcm_") || acodec == "flac";
     if is_gif {
         args.push("-an".into());
     } else {
         let is_opus = acodec == "libopus";
-        args.extend(["-c:a".into(), acodec]);
+        args.extend(["-c:a".into(), acodec.into()]);
+        if matches!(acodec, "ac3" | "mp2" | "wmav2" | "libmp3lame") {
+            args.extend(["-ar".into(), "48000".into(), "-ac".into(), "2".into()]);
+        }
         if !lossless_audio {
             let audio_bitrate = if is_opus && params.audio_bitrate == "192k" {
                 "160k".into()
@@ -2398,20 +2507,15 @@ pub fn compile_ffmpeg_cmd(doc: &Document, params: &ExportParams) -> Vec<String> 
     if params.audio_only {
         args.push("-vn".into());
     }
-    // 容器显式声明 + mp4/mov faststart(moov 前置,利于网络播放)。
-    // ffmpeg 复用器名 ≠ 扩展名:mkv 的复用器叫 matroska,m4a 叫 ipod,
-    // 直接 -f mkv / -f m4a 会报 "not a suitable output format"(旧版 MKV 导出必失败的根因)
-    let muxer = match format.as_str() {
-        "mkv" => "matroska",
-        "m4a" => "ipod",
-        other => other,
-    };
-    args.extend(["-f".into(), muxer.to_string()]);
+    args.extend(["-f".into(), profile.muxer.into()]);
+    if format == "m2ts" {
+        args.extend(["-mpegts_m2ts_mode".into(), "1".into()]);
+    }
     if is_gif {
         // GIF 循环播放(0 = 无限)
         args.extend(["-loop".into(), "0".into()]);
     }
-    if format == "mp4" || format == "mov" {
+    if matches!(format, "mp4" | "mov" | "m4v" | "3gp") {
         args.extend(["-movflags".into(), "+faststart".into()]);
     }
     args.push(params.out_path.to_str().unwrap_or("output.mp4").to_string());
@@ -2752,6 +2856,78 @@ mod tests {
     /// 真实 ffmpeg 导出矩阵:视频(容器×编码器)+ GIF + 仅音频全容器。
     /// 编译器产出完整命令 -> run_export_tracked(与生产同路径)-> ffprobe 验证流。
     #[test]
+    fn portrait_framing_selects_expected_side() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mircut-portrait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("split.mp4");
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=320x240:d=1:r=30,drawbox=x=160:w=160:h=240:color=blue:t=fill",
+                "-c:v",
+                "mpeg4"
+            ])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success());
+        let mut d = doc();
+        d.assets[0].path = src.to_string_lossy().into_owned();
+        d.assets[0].has_audio = false;
+        d.clips.truncate(1);
+        for (anchor, channel) in [(0., 0), (1., 2), (0.5, 1)] {
+            if channel == 1 {
+                d.clips[0].speed = 1.;
+                d.clips[0].fx.follow_path = (0..48)
+                    .map(|i| {
+                        let t = i as f64 / 47.;
+                        (t, 0.1 + 0.8 * t, 0.5)
+                    })
+                    .collect();
+            }
+            d.clips[0].fx.fill_anchor = Some(anchor);
+            if channel == 2 {
+                d.clips[0].speed = 0.;
+            }
+            let params = ExportParams {
+                width: 90,
+                height: 160,
+                out_path: dir.join("out.mp4"),
+                ..Default::default()
+            };
+            let out = run_export(&compile_ffmpeg_cmd(&d, &params)).unwrap();
+            let decoded = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(out)
+                .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+                .output()
+                .unwrap();
+            assert_eq!(decoded.stdout.len(), 90 * 160 * 3 * 30);
+            if channel == 1 {
+                let size = 90 * 160 * 3;
+                assert!(decoded.stdout[..size].chunks_exact(3).all(|p| p[0] > 190));
+                assert!(decoded.stdout[29 * size..]
+                    .chunks_exact(3)
+                    .all(|p| p[2] > 190));
+            } else {
+                assert!(decoded.stdout.chunks_exact(3).all(|px| px[channel] > 190));
+            }
+        }
+        for file in ["split.mp4", "out.mp4"] {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn e2e_export_matrix_real_ffmpeg() {
         run_export_matrix();
     }
@@ -3068,11 +3244,24 @@ mod tests {
                     "-show_entries",
                     "stream=codec_type",
                     "-of",
-                    "csv=p=0",
+                    "default=nokey=1:noprint_wrappers=1",
                 ])
                 .arg(out)
                 .output()
                 .unwrap();
+            assert!(probe.status.success());
+            let decoded = Command::new("ffmpeg")
+                .args(["-v", "error", "-xerror", "-i"])
+                .arg(out)
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decoded.status.success(),
+                "{} 解码失败 {}",
+                out.display(),
+                String::from_utf8_lossy(&decoded.stderr)
+            );
             let text = String::from_utf8_lossy(&probe.stdout);
             (
                 text.lines().filter(|l| l.trim() == "video").count(),
@@ -3111,7 +3300,16 @@ mod tests {
             ("libaom-av1", "webm"), // 一键免版税的组合(libaom + WebM + Opus)
             ("libaom-av1", "mkv"),
             ("libx264", "mov"),
+            ("libx264", "m4v"),
+            ("mpeg4", "avi"),
+            ("libx264", "flv"),
+            ("libx264", "ts"),
+            ("libx264", "m2ts"),
+            ("mpeg2video", "mpg"),
+            ("wmv2", "wmv"),
+            ("libx264", "3gp"),
         ] {
+            validate_format(vcodec, format).unwrap();
             let p = base(path_of(&format!("v_{vcodec}_{format}")), vcodec, format);
             let out = run(&format!("{vcodec}/{format}"), &p);
             let (v, a) = probe_streams(&out);
@@ -3128,7 +3326,7 @@ mod tests {
         assert!(v >= 1 && a == 0, "GIF 应只有视频流, got v={v} a={a}");
 
         // 仅音频:全容器(无损不写码率;ogg=libvorbis/mp3=libmp3lame/m4a=ipod muxer)
-        for format in ["wav", "flac", "ogg", "mp3", "m4a"] {
+        for format in FORMATS.iter().filter(|f| f.audio_only()).map(|f| f.ext) {
             let mut p = base(path_of(&format!("a_{format}")), "libx264", format);
             p.audio_only = true;
             let out = run(&format!("audio/{format}"), &p);
@@ -3235,6 +3433,196 @@ mod tests {
         assert!(args.contains(&"/tmp/fixture.mp4".to_string()));
         assert!(args.contains(&"-map".to_string()));
         assert!(args.last().unwrap() == "output.mp4");
+    }
+
+    #[test]
+    fn exports_real_gap_with_original_sound() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("mircut-gap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = doc();
+        d.tracks.truncate(1);
+        d.tracks[0].kind = TrackKind::File;
+        d.width = 320;
+        d.height = 240;
+        d.assets.push(d.assets[0].clone());
+        for (i, color) in ["red", "blue"].iter().enumerate() {
+            let path = dir.join(format!("{color}.mp4"));
+            assert!(Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:s=320x240:r=30:d=1"),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=1",
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "aac"
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+            d.assets[i].path = path.to_string_lossy().into_owned();
+            d.assets[i].duration_secs = 1.;
+            d.assets[i].id = format!("a{i}");
+            d.clips[i].track_id = "t1".into();
+            d.clips[i].asset.asset_id = d.assets[i].id.clone();
+            d.clips[i].lane = Some(veditor_core::Lane::Video);
+            let mut sound = d.clips[i].clone();
+            sound.id.push('a');
+            sound.lane = Some(veditor_core::Lane::Audio);
+            d.clips.push(sound);
+        }
+        for (first, second) in [(0, 30), (0, 60), (30, 75)] {
+            for (i, c) in d.clips.iter_mut().enumerate() {
+                c.start = if i % 2 == 0 { first } else { second };
+            }
+            let out_path = dir.join("out.mp4");
+            let args = compile_ffmpeg_cmd(
+                &d,
+                &ExportParams {
+                    width: 320,
+                    height: 240,
+                    out_path: out_path.clone(),
+                    ..Default::default()
+                },
+            );
+            assert!(Command::new("ffmpeg")
+                .args(["-v", "error"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=duration",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&out_path)
+                .output()
+                .unwrap();
+            let durations = String::from_utf8(probe.stdout).unwrap();
+            assert_eq!(durations.lines().count(), 2);
+            for val in durations.lines() {
+                assert!(
+                    (val.parse::<f64>().unwrap() - d.timebase.secs(second + 30)).abs() < 0.034,
+                    "{durations}"
+                );
+            }
+            let raw = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&out_path)
+                .args([
+                    "-vf",
+                    "scale=1:1",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(raw.stdout.len(), (second + 30) as usize * 3);
+            for (i, rgb) in raw.stdout.chunks(3).enumerate() {
+                let frame = i as i64;
+                if (first..first + 30).contains(&frame) {
+                    assert!(rgb[0] > 220);
+                } else if frame >= second {
+                    assert!(rgb[2] > 220);
+                } else {
+                    assert!(rgb.iter().all(|x| *x < 10), "frame {frame} = {rgb:?}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exports_zoom_and_offset_inside_canvas() {
+        // 左半红、右半蓝。验证缩小的黑边和放大后取景位置，包含负偏移。
+        let mut d = doc();
+        let params = ExportParams {
+            width: 160,
+            height: 90,
+            ..Default::default()
+        };
+        for (scale, x, expected) in [
+            (0.5, 0.5, "krbk"),
+            (2.0, 0.5, "rrbb"),
+            (2.0, 0.0, "bbbb"),
+            (1.0, 0.75, "krrb"),
+        ] {
+            d.clips[0].fx.rect = Some(veditor_core::FxRect {
+                x,
+                y: 0.5,
+                w: scale,
+                h: scale,
+                stretch: false,
+            });
+            let chain = build_video_chain(
+                &d,
+                &params,
+                &d.clips[0],
+                InputRef { idx: 0, seek: 0.0 },
+                "[out]",
+                "zoom-test",
+            );
+            let raw = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=red:s=160x90:r=30:d=1,drawbox=x=80:y=0:w=80:h=90:color=blue:t=fill",
+                    "-filter_complex",
+                    &chain,
+                    "-map",
+                    "[out]",
+                    "-frames:v",
+                    "1",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                raw.status.success(),
+                "{chain}: {}",
+                String::from_utf8_lossy(&raw.stderr)
+            );
+            assert_eq!(raw.stdout.len(), 160 * 90 * 3);
+            let colors: String = [20, 60, 100, 140]
+                .iter()
+                .map(|x| {
+                    let i = (45 * 160 + x) * 3;
+                    if raw.stdout[i] > 180 {
+                        'r'
+                    } else if raw.stdout[i + 2] > 180 {
+                        'b'
+                    } else {
+                        'k'
+                    }
+                })
+                .collect();
+            assert_eq!(colors, expected, "{chain}");
+        }
     }
 
     #[test]
@@ -3799,6 +4187,7 @@ mod tests {
             .unwrap();
         assert!(fc.contains("drawtext=text='你好世界'"), "fc = {fc}");
         assert!(fc.contains("[vsub]"), "fc = {fc}");
+        assert!(fc.contains("y=h*0.9000-text_h"));
         // map 应指向 vsub
         let map_idx = args.iter().position(|a| a == "-map").unwrap();
         assert_eq!(args[map_idx + 1], "[vsub]");
@@ -4943,6 +5332,88 @@ mod audio_offset_tests {
         doc
     }
 
+    #[test]
+    fn exported_voice_duck_recovers_after_speech() {
+        let dir = std::env::temp_dir().join(format!("mircut-mix-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = doc_with_pair(0.);
+        d.clips.retain(|c| c.lane == Some(Lane::Audio));
+        d.clips[0].start = 0;
+        d.clips[0].fx.duck_voice = true;
+        let mut other = d.tracks[0].clone();
+        other.id = "voice".into();
+        d.tracks.push(other);
+        let mut silent = d.assets[0].clone();
+        silent.id = "speech".into();
+        silent.tags.push("字幕配音".into());
+        d.assets.push(silent);
+        for (i, src) in [
+            "sine=frequency=440:sample_rate=48000:duration=3",
+            "anullsrc=r=48000:cl=mono:d=3",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = dir.join(format!("{i}.wav"));
+            assert!(std::process::Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", src])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+            d.assets[i].path = path.to_string_lossy().into_owned();
+            d.assets[i].has_video = false;
+        }
+        for start in [30, 46] {
+            let mut v = d.clips[0].clone();
+            v.id = format!("voice-{start}");
+            v.track_id = "voice".into();
+            v.asset.asset_id = "speech".into();
+            v.asset.source_out = 0.4;
+            v.fx.duck_voice = false;
+            v.start = start;
+            v.duration = 12;
+            d.clips.push(v);
+        }
+        assert_eq!(narration(&d), [(1., 58. / 30.)]);
+        let mut params = ExportParams {
+            audio_only: true,
+            format: Some("wav".into()),
+            out_path: dir.join("mix.wav"),
+            ..Default::default()
+        };
+        let sample = |args: &[String]| {
+            let path = run_export(args).unwrap();
+            let bytes = std::process::Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-i"])
+                .arg(path)
+                .args(["-ac", "1", "-ar", "16000", "-f", "s16le", "-"])
+                .output()
+                .unwrap()
+                .stdout;
+            let peak = |t: usize| {
+                bytes[t * 32..(t + 80) * 32]
+                    .chunks_exact(2)
+                    .map(|x| i16::from_le_bytes([x[0], x[1]]).unsigned_abs())
+                    .max()
+                    .unwrap() as f64
+            };
+            (peak(300), peak(1400), peak(2500))
+        };
+        let (before, between, after) = sample(&compile_ffmpeg_cmd(&d, &params));
+        assert!(
+            before > 1000.
+                && (between / before - 0.25).abs() < 0.02
+                && (after / before - 1.).abs() < 0.02,
+            "{before}/{between}/{after}"
+        );
+        d.tracks[1].muted = true;
+        params.out_path = dir.join("plain.wav");
+        assert!(narration(&d).is_empty());
+        let (_, unmixed, _) = sample(&compile_ffmpeg_cmd(&d, &params));
+        assert!((unmixed / before - 1.).abs() < 0.02);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     fn audio_chain(args: &[String]) -> String {
         args.iter()
             .zip(args.iter().skip(1))

@@ -37,7 +37,7 @@ test("关键帧:竖线拖拽改变时间(6px 触发区)", async ({ page }) => {
   // 首帧竖线在 x=0%;触发区 6px(中心 ±3px),从竖线处向右拖 48px
   await page.mouse.move(sb!.x + 2, sb!.y + sb!.height / 2);
   await page.mouse.down();
-  await page.mouse.move(sb!.x + 50, sb!.y + sb!.height / 2, { steps: 5 });
+  await page.mouse.move(sb!.x + sb!.width * 0.18, sb!.y + sb!.height / 2, { steps: 5 });
   await page.mouse.up();
   await page.waitForTimeout(600);
 
@@ -94,7 +94,9 @@ test("点击定位:开关开启时空白单击 seek,关闭时不 seek", async ({
   await tc.fill("0");
   await tc.press("Enter");
   await expect.poll(async () => await tc.inputValue()).toBe("00:00.00");
+  await page.getByRole("button", { name: "时间轴更多选项" }).click();
   await page.locator("label[title*='点击定位'] input").uncheck();
+  await page.keyboard.press("Escape");
   await page.mouse.click(clickX, cb!.y + 15);
   await page.waitForTimeout(300);
   expect(await tc.inputValue()).toBe("00:00.00");

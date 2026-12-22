@@ -1,6 +1,6 @@
 //! 特效:片段 fx/关键帧/转场/抠像/LUT/文字叠层(自动拆分自 main.rs)。
+use crate::state::EditorState as State;
 use crate::state::{reschedule_clip_track, AppState};
-use tauri::State;
 use veditor_core::{
     ClipFx, Interpolation, SetFx, SetSpeedAnim, SetTransition, Ticks, Transition, TransitionKind,
 };
@@ -8,6 +8,12 @@ use veditor_core::{
 #[tauri::command]
 pub(crate) fn set_clip_fx(clip_id: String, fx: ClipFx, state: State<'_, AppState>) -> bool {
     let mut inner = state.inner.lock().unwrap();
+    let Some(clip) = inner.doc.clip(&clip_id) else {
+        return false;
+    };
+    if inner.doc.track(&clip.track_id).is_some_and(|t| t.locked) {
+        return false;
+    }
     inner.exec(Box::new(SetFx::new(clip_id, fx)));
     true
 }
@@ -34,6 +40,10 @@ pub(crate) fn set_keyframe(
     let Some(clip) = inner.doc.clip(&clip_id).cloned() else {
         return false;
     };
+    if inner.doc.track(&clip.track_id).is_some_and(|t| t.locked) {
+        return false;
+    }
+    let t = t.clamp(0, clip.duration.max(0));
     let interp = match interp.as_str() {
         "hold" => Interpolation::Hold,
         "smooth" => Interpolation::Smooth,
@@ -206,11 +216,17 @@ pub(crate) fn auto_matting(
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    let out_dir = std::env::var("HOME")
-        .map(|home| std::path::PathBuf::from(home).join(".veditor/matting"))
-        .unwrap_or_else(|_| std::env::temp_dir().join("veditor-matting"))
-        .join(format!("{clip_id}_{h:016x}"));
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let generated = state.inner.lock().unwrap().generated.clone();
+    let out_dir = if let Some(dir) = generated {
+        dir.join("matting")
+    } else {
+        let out_dir = std::env::var("HOME")
+            .map(|home| std::path::PathBuf::from(home).join(".veditor/matting"))
+            .unwrap_or_else(|_| std::env::temp_dir().join("veditor-matting"))
+            .join(format!("{clip_id}_{h:016x}"));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        out_dir
+    };
     let produced = rvm
         .extract_alpha(std::path::Path::new(&path), source_in, span, &out_dir)
         .map_err(|e| format!("抠像失败: {e}"))?;

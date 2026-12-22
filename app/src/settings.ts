@@ -96,7 +96,7 @@ export function isShortcutCapturing() {
 
 
 const DEFAULTS: AppSettings = {
-  theme: "dark",
+  theme: "light",
   lang: "zh",
   fontFamily: "",
   accent: "",
@@ -128,7 +128,7 @@ function load(): AppSettings {
   }
   try {
     const t = localStorage.getItem("veditor-theme");
-    if (t === "light" || t === "dark") base.theme = t as ThemeName;
+    if (t) base.theme = migrateTheme(t);
   } catch {
     /* 忽略 */
   }

@@ -30,8 +30,8 @@ export async function addClip(
   return invoke("add_clip", { assetId, trackId, start, duration });
 }
 
-export async function removeClip(clipId: string): Promise<boolean> {
-  return invoke("remove_clip", { clipId });
+export async function removeClip(clipId: string, ripple = false): Promise<boolean> {
+  return invoke("remove_clip", { clipId, ripple });
 }
 
 /// 从媒体库列表移除素材(连同引用片段,可撤销;不动磁盘文件)。
@@ -45,8 +45,8 @@ export async function deleteAssetFile(assetId: string): Promise<boolean> {
 }
 
 /// 批量删除(组合命令,一次撤销)。
-export async function removeClips(clipIds: string[]): Promise<boolean> {
-  return invoke("remove_clips", { clipIds });
+export async function removeClips(clipIds: string[], ripple = false): Promise<boolean> {
+  return invoke("remove_clips", { clipIds, ripple });
 }
 
 /// 批量设置音量/静音(组合命令)。
@@ -336,9 +336,9 @@ export interface ExportRequest {
   fps: number;
   /// 质量 1-100(后端按编码器家族换算 crf/qp;50 ≈ crf20)。
   quality?: number;
-  /// 容器格式(mp4/mkv/webm/mov/gif/wav/flac/ogg/mp3/m4a;缺省按输出扩展名推断)。
+  /// 容器格式，缺省时按输出扩展名推断。
   format?: string;
-  /// 仅音频导出(跳过视频链;容器用 wav/flac/ogg/mp3/m4a)。
+  /// 仅导出音频时跳过视频处理。
   audioOnly?: boolean;
   /// 兼容旧字段:显式 crf(quality 未传时生效)。
   crf?: number;
@@ -354,6 +354,7 @@ export interface DetectedEncoders {
   hardware: string[];
   /// ffmpeg 清单存在但试编失败(硬件/驱动缺失)。
   unavailable: string[];
+  unavailable_formats?: string[];
 }
 
 export async function exportVideo(req: ExportRequest): Promise<string> {
@@ -484,8 +485,8 @@ export interface UpdateResult {
   current: string;
   /** 新版发布日期(YYYY-MM-DD,可选)。 */
   date?: string;
-  /** 当前平台安装包直链(清单未提供时退化为官网下载页)。 */
-  downloadUrl?: string;
+  canInstall: boolean;
+  history: { version: string; date: string; changes: string[]; changes_en?: string[] }[];
   changes: string[];
   changesEn: string[];
 }
@@ -495,19 +496,12 @@ export async function checkUpdate(): Promise<UpdateResult> {
   return invoke("check_update");
 }
 
-export interface UpdateDownloadProgress {
-  percent: number;
-  received?: number;
-  total?: number;
-  done?: boolean;
-  /** 下载完成后安装包所在路径。 */
-  path?: string;
+export function downloadUpdate(version: string): Promise<void> {
+  return invoke("download_update", { version });
 }
 
-/// 下载更新安装包到系统下载目录(进度经 update-download-progress 事件推送;
-/// 完成后由后端自动打开所在文件夹)。返回安装包路径。
-export async function downloadUpdate(url: string): Promise<string> {
-  return invoke("download_update", { url });
+export function installUpdate(version: string, revision: string): Promise<void> {
+  return invoke("install_update", { version, revision });
 }
 
 export interface PackManifestItem {
@@ -592,6 +586,7 @@ export async function previewExportCmd(req: ExportRequest): Promise<string> {
       crf: req.crf ?? null,
       vcodec: req.vcodec ?? null,
       format: req.format ?? null,
+      audio_only: req.audioOnly ?? false,
       loudness_normalize: req.loudnessNormalize ?? false,
       doc_snapshot: req.docSnapshot ?? null,
     },
@@ -603,6 +598,22 @@ export async function newProject(): Promise<Document> {
   return invoke("new_project");
 }
 
+export function openExample(id: string, revision: string): Promise<Document> {
+  return invoke("open_example", { id, revision });
+}
+
+export type ProjectSummary = {
+  modified: number | null;
+  seconds: number;
+  width: number;
+  height: number;
+  cover: [string, number] | null;
+};
+
+export function projectSummary(path: string): Promise<ProjectSummary> {
+  return invoke("project_summary", { path });
+}
+
 export async function listRecentProjects(): Promise<string[]> {
   return invoke("list_recent_projects");
 }
@@ -611,8 +622,8 @@ export async function getProjectPath(): Promise<string | null> {
   return invoke("get_project_path");
 }
 
-export async function saveProject(path: string): Promise<void> {
-  await invoke("save_project", { path });
+export async function saveProject(path: string): Promise<Document> {
+  return invoke("save_project", { path });
 }
 
 export async function openProject(path: string): Promise<Document> {

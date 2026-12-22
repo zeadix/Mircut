@@ -7,8 +7,8 @@ import App from "./App";
 import "./styles.css";
 
 // 冒烟测试模式(VITE_MOCK_TAURI=1):在任何 API 调用前安装 IPC mock
-installMockTauri();
-// 主题恢复(暗色默认,亮色经 localStorage 持久化)
+const startInEditor = installMockTauri();
+// 主题恢复(浅色默认,亮色经 localStorage 持久化)
 initTheme();
 // 设置弹窗选择的主题(veditor-settings)优先于旧 veditor-theme 键
 try {
@@ -101,6 +101,6 @@ document.addEventListener("dblclick", (e) => {
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <App />
+    <App startInEditor={startInEditor} />
   </React.StrictMode>
 );

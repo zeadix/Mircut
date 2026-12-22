@@ -31,15 +31,7 @@ export default class ErrorBoundary extends Component<Props, State> {
   render() {
     if (this.state.error) {
       return (
-        <div
-          style={{
-            padding: 12,
-            color: "var(--danger, #ff6b6b)",
-            fontSize: 12,
-            overflow: "auto",
-            whiteSpace: "pre-wrap",
-          }}
-        >
+        <div className="panel-error" role="alert">
           ⚠ {this.props.label ?? "面板"}渲染出错: {this.state.error.message}
           <div style={{ marginTop: 8 }}>
             <button className="btn" onClick={() => this.setState({ error: null })}>

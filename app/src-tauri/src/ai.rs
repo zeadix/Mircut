@@ -1,9 +1,37 @@
 //! AI:TTS 配音 + 人声分离 + 模型管理(自动拆分自 main.rs)。
 use crate::state::AppState;
+use crate::state::EditorState as State;
 use crate::util::env_has;
 use serde::Serialize;
-use tauri::State;
 use veditor_core::{Asset, AssetRef, Clip, Command, Compound, SetFx};
+
+pub(crate) fn generated_dir(kind: &str) -> Result<std::path::PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .ok_or("无法定位用户目录")?;
+    let dir = std::path::PathBuf::from(home)
+        .join(".veditor/generated")
+        .join(kind);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+pub(crate) fn voice_file(voice: Option<&str>) -> Result<std::path::PathBuf, String> {
+    let voices = veditor_ai::list_piper_voices();
+    let id = voice
+        .or_else(|| voices.first().map(String::as_str))
+        .ok_or("请先在 AI 能力中心下载中文音色")?;
+    if !voices.iter().any(|v| v == id) {
+        return Err("找不到配套的音色模型和配置".into());
+    }
+    let models = crate::models::models_dir();
+    let user = models.with_file_name("voices");
+    [user, models]
+        .into_iter()
+        .map(|d| d.join(format!("{id}.onnx")))
+        .find(|p| p.is_file() && p.with_extension("onnx.json").is_file())
+        .ok_or("音色文件缺失".into())
+}
 
 /// TTS 音色清单(piper:~/.veditor/voices/*.onnx;espeak 无音色概念)。
 #[tauri::command]
@@ -37,45 +65,23 @@ pub(crate) fn tts_synthesize(
         // 降级不静默:前端按 engine 提示机械音
         "espeak-ng"
     };
-    // D3:指定音色缺失时报错(此前静默回退默认音色,用户选 A 得到 B);
-    // 音色来源:voices/(手动放置)或 models/(模型面板下载)
-    let voice_path = match voice.as_deref() {
-        Some(v) => {
-            let home = std::env::var("HOME").ok();
-            let candidates = home
-                .iter()
-                .flat_map(|h| {
-                    [
-                        std::path::PathBuf::from(h)
-                            .join(".veditor/voices")
-                            .join(format!("{v}.onnx")),
-                        std::path::PathBuf::from(h)
-                            .join(".veditor/models")
-                            .join(format!("{v}.onnx")),
-                    ]
-                })
-                .collect::<Vec<_>>();
-            candidates
-                .into_iter()
-                .find(|p| p.exists())
-                .map(Some)
-                .unwrap_or_else(|| {
-                    Some(std::path::PathBuf::from(format!(
-                        "~/.veditor/voices/{v}.onnx"
-                    )))
-                })
-        }
-        None => None,
-    };
-    let resolved = voice_path.clone().filter(|p| p.exists());
-    if let (Some(v), None) = (voice.as_deref(), &resolved) {
-        return Err(format!(
-            "音色模型不存在: {v}.onnx(可在字幕面板下载 Piper 音色,或放入 ~/.veditor/voices/)"
-        ));
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("配音编号无效".into());
     }
+    let resolved = if engine == "piper" {
+        Some(voice_file(voice.as_deref())?)
+    } else if voice.is_some() {
+        return Err("请先安装 Piper 配音引擎".into());
+    } else {
+        None
+    };
     let tts = veditor_ai::Tts {
         engine: engine.into(),
-        out_dir: std::env::temp_dir().join("veditor-tts"),
+        out_dir: generated_dir("tts")?,
         voice: resolved,
     };
     let wav = tts.synthesize(&text, &id).map_err(|e| e.to_string())?;
@@ -119,8 +125,15 @@ pub(crate) fn separate_stems(
                 .into(),
         );
     };
-    let out_dir = std::env::temp_dir().join("veditor-stems");
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let out_dir = state.inner.lock().unwrap().generated_dir("stems")?;
+    let out_dir = out_dir.join(format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
     let (vocals, inst) = separator
         .separate(std::path::Path::new(&asset.path), &out_dir)
         .map_err(|e| format!("分离失败: {e}"))?;

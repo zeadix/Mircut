@@ -1,0 +1,14 @@
+{
+  "video": [
+    "mp4", "mov", "mkv", "webm", "avi", "m4v",
+    "ts", "mts", "m2ts", "m2t", "mpg", "mpeg", "vob", "mxf", "dv",
+    "flv", "f4v", "wmv", "asf", "3gp", "3g2", "ogv", "rm", "rmvb",
+    "divx", "qt", "mod", "tod"
+  ],
+  "audio": [
+    "mp3", "wav", "aac", "ogg", "flac", "m4a", "opus", "aif", "aiff",
+    "ac3", "eac3", "mka", "mp2", "wma", "amr"
+  ],
+  "image": ["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "tif", "tiff"],
+  "subtitle": ["srt", "ass"]
+}

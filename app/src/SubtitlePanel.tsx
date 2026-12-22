@@ -1,18 +1,25 @@
 import { useEffect, useState, memo } from "react";
+import TranscriptDialog from "./TranscriptDialog";
+import ModelCenter from "./ModelCenter";
+import DubbingDialog from "./DubbingDialog";
+import StoryCaptions from "./StoryCaptions";
+import type {Clip} from "./types";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import * as api from "./api";
-import type { SubtitleTrack } from "./types";
+import {usePanel} from "./PanelContext";
+import type { SubtitleTrack,SubtitleCue } from "./types";
 
 interface Props {
-  assetPaths: string[];
+  projectTrack?: SubtitleTrack;
+  hasClips: boolean;
   onRefresh: () => Promise<void>;
   fps: number;
 }
 
 /// 字幕面板:ASR 识别 / SRT 导入导出 / 逐条编辑。
-function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
+function SubtitlePanelInner({ projectTrack, hasClips, onRefresh, fps }: Props) {
   const [track, setTrack] = useState<SubtitleTrack | null>(null);
   const [status, setStatus] = useState("");
   /// 识别设置:模型(已下载列表;空 = 缺省 small→base)+ 语言。
@@ -38,9 +45,9 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
 
   // 模型列表就绪后自动选中第一个已下载模型(用户可改选)
   useEffect(() => {
-    if (!selModel) {
+    if (!models.some(m=>m.id===selModel && m.downloaded)) {
       const dl = models.find((m) => m.downloaded);
-      if (dl) setSelModel(dl.id);
+      setSelModel(dl?.id ?? "");
     }
   }, [models, selModel]);
   /// whisper-cli 引擎是否可用(任意模型缺引擎时显示设置入口)。
@@ -56,9 +63,22 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
   });
   const [installing, setInstalling] = useState(false);
   const [installStage, setInstallStage] = useState("");
-  const [dlId, setDlId] = useState<string | null>(null);
+  const [cutting,setCutting]=useState(false);
+  const [scope,setScope]=useState<"mix"|"main"|null>(null);
+  const [dubbing,setDubbing]=useState(false);
   const [editing, setEditing] = useState<number | null>(null);
+  const ctx=usePanel();
+  const [search,find]=useState(""),[replacement,replace]=useState("");
+  const [range,setRange]=useState([0,0]);
   const [draft, setDraft] = useState("");
+
+  useEffect(() => {
+    if (!projectTrack) {setTrack(null);setEditing(null);}
+    if (projectTrack) {
+      setTrack(projectTrack);
+      if (projectTrack.style) setStyle(s => ({...s, ...projectTrack.style}));
+    }
+  }, [projectTrack]);
 
   async function load() {
     setTrack(await invoke("get_subtitles"));
@@ -76,7 +96,7 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
       // 字幕面板只管语音识别:过滤出 ASR 模型(抠像 RVM/配音音色 Piper 属各自功能面板)
       const ms = all.filter((m) => m.id.startsWith("ggml-"));
       setModels(ms);
-      setEngineMissing(ms.some((m) => m.downloaded && !m.engineAvailable));
+      setEngineMissing(ms.some((m) => m.id.startsWith("ggml-") && m.downloaded && !m.engineAvailable));
     }).catch(() => {});
     const un = listen<{ id: string; percent: number; done?: boolean }>(
       "model-download-progress",
@@ -84,8 +104,8 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
         // 下载完成事件:刷新清单;若引擎未就绪自动补装(一次性)
         if (!e.payload.done) return;
         api.listModels().then(async (ms) => {
-          setModels(ms);
-          const missing = ms.some((m) => m.downloaded && !m.engineAvailable);
+          setModels(ms.filter(m=>m.id.startsWith("ggml-")));
+          const missing = ms.some((m) => m.id.startsWith("ggml-") && m.downloaded && !m.engineAvailable);
           if (missing && !installing) {
             await installEngineInner();
           } else {
@@ -98,17 +118,14 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
       setInstallStage(e.payload.stage);
       if (e.payload.stage === "done") {
         api.listModels().then((ms) => {
-          setModels(ms);
-          setEngineMissing(ms.some((m) => m.downloaded && !m.engineAvailable));
+          setModels(ms.filter(m=>m.id.startsWith("ggml-")));
+          setEngineMissing(ms.some((m) => m.id.startsWith("ggml-") && m.downloaded && !m.engineAvailable));
         }).catch(() => {});
       }
     });
     return () => {
       un.then((f) => f());
       unEngine.then((f) => f());
-    };
-    return () => {
-      un.then((f) => f());
     };
   }, []);
 
@@ -120,8 +137,8 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
     try {
       await api.installWhisperEngine();
       const ms = await api.listModels();
-      setModels(ms);
-      const missing = ms.some((m) => m.downloaded && !m.engineAvailable);
+      setModels(ms.filter(m=>m.id.startsWith("ggml-")));
+      const missing = ms.some((m) => m.id.startsWith("ggml-") && m.downloaded && !m.engineAvailable);
       setStatus(missing ? "引擎仍不可用:请检查所选 whisper-cli" : "识别引擎已就绪");
       setEngineMissing(missing);
       return !missing;
@@ -147,10 +164,10 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
     try {
       await api.setWhisperCliPath(path);
       const ms = await api.listModels();
-      setModels(ms);
-      setEngineMissing(ms.some((m) => m.downloaded && !m.engineAvailable));
+      setModels(ms.filter(m=>m.id.startsWith("ggml-")));
+      setEngineMissing(ms.some((m) => m.id.startsWith("ggml-") && m.downloaded && !m.engineAvailable));
       setStatus(
-        ms.some((m) => m.downloaded && !m.engineAvailable)
+        ms.some((m) => m.id.startsWith("ggml-") && m.downloaded && !m.engineAvailable)
           ? "引擎仍不可用:请确认选择的是 whisper-cli 可执行文件"
           : "whisper-cli 引擎设置成功,现在可以 AI 识别字幕了"
       );
@@ -161,34 +178,15 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
     }
   }
 
-  async function onDownloadModel(id: string) {
-    setDlId(id);
-    setStatus("下载中...(大模型可能需要数分钟)");
-    try {
-      await api.downloadModel(id);
-      setModels(await api.listModels());
-      setStatus("模型下载完成");
-    } catch (e) {
-      setStatus(`下载失败: ${String(e).slice(0, 160)}`);
-    } finally {
-      setDlId(null);
-    }
-  }
-
-  async function onDeleteModel(id: string) {
-    try {
-      await api.deleteModel(id);
-      setModels(await api.listModels());
-      setStatus("模型已删除");
-    } catch (e) {
-      setStatus(`删除失败: ${e}`);
-    }
-  }
+  useEffect(()=>{
+    function update(){api.listModels().then(all=>setModels(all.filter(m=>m.id.startsWith("ggml-")))).catch(e=>setStatus(String(e)))}
+    window.addEventListener("local-models-changed",update)
+    return ()=>window.removeEventListener("local-models-changed",update)
+  },[])
 
   async function onAsr() {
-    const path = assetPaths[0];
-    if (!path) {
-      setStatus("请先导入含音频的素材");
+    if (!hasClips) {
+      setStatus("请先把含音频的素材加入时间轴");
       return;
     }
     // 缺引擎:自动下载安装(一次性),完成后继续真实识别
@@ -197,18 +195,20 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
       const ok = await installEngineInner();
       if (!ok) return; // 安装失败:状态栏已提示
     }
+    if (!selModel) { setStatus("请先下载语音识别模型"); return; }
+    const replace = !!track?.cues.length;
+    if(replace){ctx.setPlaying(false);setScope("mix");return;}
     setTranscribing(true);
     setStatus("识别中… 0%");
     try {
       const r = await invoke<{ segments: { start_secs: number; end_secs: number; text: string }[]; engine: string; cancelled?: boolean }>(
-        "transcribe",
-        { path, modelId: selModel || undefined, language: lang }
+        "transcribe_timeline",
+        { replace, modelId: selModel || undefined, language: lang }
       );
       if (r.cancelled) {
         setStatus("已中断等待(后台推理可能仍在进行)");
         return;
       }
-      await invoke("apply_subtitle_segments", { segments: r.segments, offsetTicks: 0 });
       await load();
       await onRefresh();
       setStatus(`完成(${r.engine}):${r.segments.length} 段`);
@@ -304,61 +304,81 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
     await onRefresh();
   }
 
-  async function saveCue(i: number) {
-    if (!track) return;
-    const cue = { ...track.cues[i], text: draft };
-    await invoke("set_subtitle_cue", { index: i, cue });
-    setEditing(null);
-    await load();
-    await onRefresh();
+  async function change(next:SubtitleCue[]){
+    if(!track)return;
+    try{
+      await invoke("edit_subtitle_cues",{expected:track.cues,next});
+      setEditing(null);setStatus("字幕已更新，可一次撤销");
+      await load();await onRefresh();
+    }catch(e){setStatus(String(e));}
   }
-
-  async function removeCue(i: number) {
-    await invoke("remove_subtitle_cue", { index: i });
-    await load();
-    await onRefresh();
+  function patch(index:number,count:number,...items:SubtitleCue[]){
+    if(!track)return;
+    const next=[...track.cues];
+    next.splice(index,count,...items);
+    return change(next);
   }
+  function saveCue(i:number){return patch(i,1,{text:draft.trim(),start:range[0],end:range[1]});}
+  function split(i:number,cursor:number){
+    const [start,end]=range;
+    const mid=Math.round(start+(end-start)*cursor/draft.length);
+    if(!(mid>start&&mid<end&&draft.slice(0,cursor).trim()&&draft.slice(cursor).trim())){setStatus("请把光标放在要拆开的两个字之间，并留出至少两帧");return;}
+    return patch(i,1,{text:draft.slice(0,cursor).trim(),start,end:mid},{text:draft.slice(cursor).trim(),start:mid,end});
+  }
+  const matches=track?.cues.filter(c=>search&&c.text.includes(search)).length??0;
 
   return (
-    <div style={{ padding: 12, fontSize: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-      {/* AI 模型管理 */}
-      <fieldset style={{ borderColor: "var(--border)" }}>
-        <legend>AI 模型</legend>
-        {models.map((m) => (
-          <div key={m.id} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
-            <span
-              style={{
-                flex: 1,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-              title={m.desc}
-            >
-              {m.name}{" "}
-              <span style={{ color: "var(--text-dim)", fontSize: 10 }}>
-                {Math.round(m.size / 1_000_000)}MB
-              </span>
-            </span>
-            {m.downloaded ? (
-              <>
-                <span style={{ color: "var(--ok)", fontSize: 10 }}>已下载</span>
-                <button className="btn sm" onClick={() => onDeleteModel(m.id)}>
-                  删除
-                </button>
-              </>
-            ) : (
-              <button className="btn sm" disabled={dlId === m.id} onClick={() => onDownloadModel(m.id)}>
-                {dlId === m.id ? "下载中…" : "下载"}
-              </button>
-            )}
-
-          </div>
-        ))}
-      </fieldset>
-
-      <fieldset style={{ borderColor: "var(--border)" }}>
+    <div className="tool-page subtitle-tools">
+      {scope&&<StoryCaptions fps={fps} end={Math.max(0,...ctx.doc.clips.map((c:Clip)=>c.start+c.duration))} mixdown={scope==="mix"} language={lang} initialModel={selModel} existing={track?.cues.length}
+        close={()=>setScope(null)} done={async dub=>{setScope(null);await load();await onRefresh();if(dub)setDubbing(true)}}/>}
+      {cutting&&track&&<TranscriptDialog doc={ctx.doc} cues={track.cues} fps={fps} close={()=>setCutting(false)}
+        done={()=>{setCutting(false);setStatus("已同步剪辑全部轨道，可一次撤销");void onRefresh().then(load).catch(e=>setStatus(String(e)))}}/>}
+      {dubbing&&track&&<DubbingDialog cues={track.cues} fps={fps} close={()=>setDubbing(false)}
+        done={n=>{setDubbing(false);setStatus(`已添加 ${n} 句配音，可一次撤销`);void onRefresh().catch(e=>setStatus(String(e)))}}/>}
+      <div className="tool-section"><h3>自动字幕</h3><ModelCenter/></div>
+      <div className="caption-models">
+        <span style={{ color: "var(--text-dim)" }}>模型</span>
+        <select className="ti" aria-label="识别模型" value={selModel} onChange={(e) => setSelModel(e.target.value)} title="识别用模型(仅已下载的模型)">
+          {models.filter((m) => m.downloaded).map((m) => (
+            <option key={m.id} value={m.id}>{m.name}</option>
+          ))}
+          {models.every((m) => !m.downloaded) && <option value="">(未下载任何模型)</option>}
+        </select>
+        <span style={{ color: "var(--text-dim)" }}>语言</span>
+        <select className="ti" aria-label="识别语言" value={lang} onChange={(e) => setLang(e.target.value)} title="识别语言(auto = 自动检测)">
+          {[["auto", "自动检测"], ["zh", "中文"], ["en", "英语"], ["ja", "日语"], ["ko", "韩语"], ["fr", "法语"], ["de", "德语"], ["es", "西班牙语"], ["ru", "俄语"]].map(([v, n]) => (
+            <option key={v} value={v}>{n}</option>
+          ))}
+        </select>
+      </div>
+      <div className="tool-buttons caption-detect">
+        <button className="btn" disabled={transcribing||!hasClips} onClick={()=>{ctx.setPlaying(false);setScope("main")}}>识别主画面原声</button>
+        <button
+          className="btn tool-action"
+          title="使用已下载模型识别语音,生成字幕"
+          onClick={onAsr}
+          disabled={transcribing}
+        >
+          AI 识别字幕 · 整条时间轴
+        </button>
+        {transcribing && (
+          <button className="btn" title="放弃等待(后台推理可能仍在进行)" onClick={onCancelAsr}>
+            取消
+          </button>
+        )}
+      </div>
+      <div className="tool-section"><h3>字幕编辑 · {track?.cues.length || 0} 句</h3></div>
+      <div className="story-row" style={{flexWrap:"wrap"}}>
+        <button className="btn" disabled={transcribing||!track?.cues.length||editing!==null||!hasClips} onClick={()=>setCutting(true)}>按字幕剪辑</button>
+        <button className="btn" disabled={transcribing||!track?.cues.some(c=>c.text.trim())||editing!==null}
+          title="按每句字幕的起点生成独立音频片段" onClick={()=>setDubbing(true)}>字幕配音</button>
+      </div>
+      <fieldset>
         <legend>字幕样式</legend>
+        <div className="story-row">
+          <button className="btn sm" onClick={()=>{try{localStorage.setItem("mircut-caption-style",JSON.stringify(style));setStatus("已保存到本机")}catch{setStatus("保存样式失败")}}}>保存我的样式</button>
+          <button className="btn sm" onClick={async()=>{try{const saved=localStorage.getItem("mircut-caption-style");if(saved)await applyStyle(JSON.parse(saved));else setStatus("请先保存样式")}catch{setStatus("无法读取样式")}}}>套用样式</button>
+        </div>
         <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 6, flexWrap: "wrap" }}>
           <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11 }}>
             字号
@@ -384,82 +404,40 @@ function SubtitlePanelInner({ assetPaths, onRefresh, fps }: Props) {
         <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11 }}>
           垂直位置
           <input type="range" min={5} max={95} value={style.pos_y ?? 90}
-            onChange={(e) => void applyStyle({ pos_y: Number(e.target.value) })} style={{ flex: 1 }}
+            onChange={(e) => void applyStyle({ pos_y: Number(e.target.value) })} style={{ flex: 1, minWidth: 0 }}
             title="字幕底边在画面中的垂直位置" />
           <span style={{ color: "var(--text-dim)", width: 34 }}>{Math.round(style.pos_y ?? 90)}%</span>
         </label>
       </fieldset>
 
-      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", fontSize: 11 }}>
-        <span style={{ color: "var(--text-dim)" }}>模型</span>
-        <select className="ti" value={selModel} onChange={(e) => setSelModel(e.target.value)} title="识别用模型(仅已下载的模型)">
-          {models.filter((m) => m.downloaded).map((m) => (
-            <option key={m.id} value={m.id}>{m.name}</option>
-          ))}
-          {models.every((m) => !m.downloaded) && <option value="">(未下载任何模型)</option>}
-        </select>
-        <span style={{ color: "var(--text-dim)" }}>语言</span>
-        <select className="ti" value={lang} onChange={(e) => setLang(e.target.value)} title="识别语言(auto = 自动检测)">
-          {[["auto", "自动检测"], ["zh", "中文"], ["en", "英语"], ["ja", "日语"], ["ko", "韩语"], ["fr", "法语"], ["de", "德语"], ["es", "西班牙语"], ["ru", "俄语"]].map(([v, n]) => (
-            <option key={v} value={v}>{n}</option>
-          ))}
-        </select>
-      </div>
-      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-        <button
-          className="btn"
-          title="使用已下载模型识别语音,生成字幕"
-          onClick={onAsr}
-          disabled={transcribing}
-        >
-          AI 识别字幕
-        </button>
-        {transcribing && (
-          <button className="btn" title="放弃等待(后台推理可能仍在进行)" onClick={onCancelAsr}>
-            取消
-          </button>
-        )}
+      <div className="tool-buttons file-formats">
         <button className="btn" onClick={onImportSrt}>导入 SRT</button>
         <button className="btn" onClick={onExportSrt}>导出 SRT</button>
         <button className="btn" onClick={onImportAss}>导入 ASS</button>
         <button className="btn" onClick={onExportAss}>导出 ASS</button>
       </div>
-      <div style={{ color: "var(--text-dim)" }}>{status}</div>
-      <div style={{ overflowY: "auto", maxHeight: 300 }}>
-        {track?.cues.map((c, i) => (
-          <div
-            key={i}
-            className="asset-card"
-            style={{ display: "flex", gap: 6, alignItems: "center" }}
-          >
-            <span style={{ color: "var(--text-dim)", width: 90, flexShrink: 0 }}>
-              {(c.start / fps).toFixed(1)}-{(c.end / fps).toFixed(1)}s
-            </span>
-            {editing === i ? (
-              <>
-                <input
-                  className="ti"
-                  style={{ flex: 1 }}
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && saveCue(i)}
-                />
-                <button className="btn" onClick={() => saveCue(i)}>存</button>
-              </>
-            ) : (
-              <>
-                <span
-                  style={{ flex: 1, cursor: "pointer" }}
-                  onClick={() => {
-                    setEditing(i);
-                    setDraft(c.text);
-                  }}
-                >
-                  {c.text || <em style={{ color: "var(--text-dim)" }}>(空)</em>}
-                </span>
-                <button className="btn" onClick={() => removeCue(i)}>×</button>
-              </>
-            )}
+      <div role="status" className="caption-feedback">{status}</div>
+      {!!track?.cues.length&&<details>
+        <summary>查找与替换</summary>
+        <div className="caption-tools">
+          <input className="ti" aria-label="查找字幕" placeholder="查找" value={search} onChange={e=>find(e.target.value)}/>
+          <input className="ti" aria-label="替换为" placeholder="替换为" value={replacement} onChange={e=>replace(e.target.value)}/>
+          <button className="btn" disabled={!matches||editing!==null} onClick={()=>change(track.cues.map(c=>({...c,text:c.text.split(search).join(replacement)})))}>替换 {matches} 句</button>
+        </div>
+      </details>}
+      <div className="caption-lines">
+        {track?.cues.map((c,i)=>(
+          <div key={i} className="caption-line">
+            <button className="caption-time" title="定位这句字幕" onClick={()=>{ctx.setPlaying(false);ctx.setPlayhead(c.start)}}>{(c.start/fps).toFixed(2)} – {(c.end/fps).toFixed(2)} 秒</button>
+            {editing===i?<div className="caption-tools">
+              {range.map((n,j)=><label key={j}>{j?"结束帧":"开始帧"}<input type="number" min={0} className="ti" value={n} onChange={e=>setRange(range.map((v,k)=>j===k?Math.round(+e.target.value):v))}/></label>)}
+              <input id="caption-draft" autoFocus className="ti" aria-label="字幕内容" value={draft} onChange={e=>setDraft(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"&&!e.nativeEvent.isComposing)saveCue(i);if(e.key==="Escape")setEditing(null)}}/>
+              <button className="btn primary" onClick={()=>saveCue(i)}>保存</button>
+              <button className="btn" onClick={()=>split(i,(document.getElementById("caption-draft") as HTMLInputElement).selectionStart??0)}>光标处拆分</button>
+              <button className="btn" disabled={!track.cues[i+1]} onClick={()=>patch(i,2,{start:range[0],end:track.cues[i+1].end,text:draft+" "+track.cues[i+1].text})}>合并下一句</button>
+              <button className="btn" onClick={()=>setEditing(null)}>取消</button>
+              <button className="btn" onClick={()=>patch(i,1)}>删除</button>
+            </div>:<button className="caption-text" disabled={editing!==null} onClick={()=>{setEditing(i);setDraft(c.text);setRange([c.start,c.end])}}>{c.text||"空字幕"}</button>}
           </div>
         ))}
         {track && track.cues.length === 0 && (

@@ -70,6 +70,7 @@ test("块移动:中心点插入 + 右侧推挤 + 空隙直落", async ({ page })
       return singles.length ? [{ clip_id: `x${singles.length}`, new_start: -1 }] : null;
     });
 
+  await page.getByTitle(/^自动前移/).click();
   // ===== 1. 拖 A 到 x=100(t=200,扣抓取偏移 44 → 156,磁吸 20 ticks 容差吸附 150)
   // 落点 150 与 B[90,180) 重叠 → B/C 级联右移让位(光标跟手,不传送到 C 边缘) =====
   await page.mouse.move(box!.x + 22, box!.y + 50);

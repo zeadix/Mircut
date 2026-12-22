@@ -1,13 +1,13 @@
 //! 字幕:SRT/ASS/ASR/字幕轨编辑(自动拆分自 main.rs)。
 use crate::state::AppState;
+use crate::state::EditorState as State;
 use serde::Serialize;
 use std::path::PathBuf;
-use tauri::State;
 use veditor_ai::Transcriber;
 
 #[derive(Serialize)]
 pub(crate) struct AsrResult {
-    segments: Vec<veditor_ai::TranscriptSegment>,
+    pub(crate) segments: Vec<veditor_ai::TranscriptSegment>,
     engine: String,
     /// true = 用户取消等待(推理可能仍在后台进行,结果丢弃)。
     #[serde(default)]
@@ -18,7 +18,7 @@ pub(crate) struct AsrResult {
 /// progress = whisper 进度通道(0-100;仅进程内引擎支持,外部 CLI/静音切分忽略)。
 /// model = 用户所选模型文件(必须存在;None = 缺省顺序 small→base)。
 /// language = 识别语言(whisper 语言代码;None = auto)。
-fn transcribe_media(
+pub(crate) fn transcribe_media(
     media: &std::path::Path,
     progress: Option<std::sync::mpsc::Sender<i32>>,
     model_id: Option<String>,
@@ -106,15 +106,26 @@ pub(crate) async fn transcribe(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AsrResult, String> {
+    transcribe_native(path, model_id, language, Some(app), state).await
+}
+
+pub(crate) async fn transcribe_native(
+    path: String,
+    model_id: Option<String>,
+    language: Option<String>,
+    app: Option<tauri::AppHandle>,
+    state: State<'_, AppState>,
+) -> Result<AsrResult, String> {
     use std::sync::atomic::Ordering;
     use tauri::Emitter;
     let _ = state;
     ASR_CANCEL.store(false, Ordering::SeqCst);
     // 推理放阻塞线程池;whisper 进度(0-100)经通道转发为 Tauri 事件
     let (tx, rx) = std::sync::mpsc::channel::<i32>();
+    let progress = app.is_some().then_some(tx);
     let p = path.clone();
     let task = tauri::async_runtime::spawn_blocking(move || {
-        transcribe_media(std::path::Path::new(&p), Some(tx), model_id, language)
+        transcribe_media(std::path::Path::new(&p), progress, model_id, language)
     });
     loop {
         if ASR_CANCEL.load(Ordering::SeqCst) {
@@ -127,125 +138,244 @@ pub(crate) async fn transcribe(
         }
         match rx.recv_timeout(std::time::Duration::from_millis(60)) {
             Ok(percent) => {
-                let _ = app.emit(
-                    "transcribe-progress",
-                    serde_json::json!({ "percent": percent }),
-                );
+                let _ = app.as_ref().map(|app| {
+                    app.emit(
+                        "transcribe-progress",
+                        serde_json::json!({ "percent": percent }),
+                    )
+                });
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // 识别仍在进行;Timeout 仅用于让出事件循环
+                // 部分推理引擎保留进度回调。任务已结束时不再等待发送端释放。
+                if task.inner().is_finished() {
+                    break;
+                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     let r = task.await.map_err(|e| format!("识别任务失败: {e}"))??;
-    let _ = app.emit("transcribe-progress", serde_json::json!({ "percent": 100 }));
+    let _ = app
+        .as_ref()
+        .map(|app| app.emit("transcribe-progress", serde_json::json!({ "percent": 100 })));
     Ok(r)
 }
 
-/// 整条时间线混音导出为 16k mono wav(供语音识别;忽略变速/淡入淡出)。
-fn build_timeline_mixdown(state: &State<'_, AppState>) -> Result<PathBuf, String> {
-    use std::process::Command;
-    // 仅在收集片段信息时持锁;ffmpeg 等待(长素材可达分钟级)绝不持锁 ——
-    // 否则整条命令层(含 get_document)在等待期间全部冻结,窗口无响应。
-    let (items, out) = {
-        let mut inner = state.inner.lock().unwrap();
-        inner.ensure();
-        let tb = inner.doc.timebase;
-        let tps = tb.num as f64 / tb.den.max(1) as f64;
-        // 收集全部含音频的片段(时间轴绝对位置)
-        let mut items: Vec<(String, i64, f64, f64)> = Vec::new(); // (path, start_ms, src_in, dur_secs)
-        for c in inner.doc.clips.iter() {
-            let Some(a) = inner.doc.asset(&c.asset.asset_id) else {
-                continue;
-            };
-            if !a.has_audio || a.path.contains("://") {
-                continue;
-            }
-            let speed = if c.speed > 0.0 { c.speed } else { 1.0 };
-            let dur_secs = c.duration as f64 / tps / speed;
-            if dur_secs <= 0.02 {
-                continue;
-            }
-            let start_ms = ((c.start as f64 / tps) * 1000.0).round() as i64;
-            items.push((a.path.clone(), start_ms, c.asset.source_in, dur_secs));
-        }
-        if items.is_empty() {
-            return Err("时间线上没有含音频的片段".into());
-        }
-        let dir = std::env::temp_dir().join("veditor-asr");
-        let _ = std::fs::create_dir_all(&dir);
-        let out = dir.join("timeline-mix.wav");
-        let _ = std::fs::remove_file(&out);
-        (items, out)
+/// 从与视频导出相同的时间轴快照生成语音输入，不持有工程锁。
+pub(crate) fn timeline_audio(
+    doc: &veditor_core::Document,
+    out: PathBuf,
+) -> Result<Vec<String>, String> {
+    // 导出会给静音片段保留等长静音流，单看 -map 不能判断是否有声音。
+    if !doc.tracks.iter().any(|track| {
+        track.audio_on
+            && !track.muted
+            && doc
+                .clips_on_lane(&track.id, veditor_core::Lane::Audio)
+                .iter()
+                .any(|c| {
+                    !c.muted
+                        && (c.volume > 0. || !c.fx.volume.keyframes.is_empty())
+                        && doc
+                            .asset(&c.asset.asset_id)
+                            .is_some_and(|asset| asset.has_audio)
+                })
+    }) {
+        return Err("时间轴没有可用的音频，请检查素材与轨道静音设置".into());
+    }
+    let params = veditor_export::ExportParams {
+        out_path: out,
+        audio_only: true,
+        format: Some("wav".into()),
+        ..Default::default()
     };
-
-    // 单片段:直接裁剪该片段;多片段:多输入 adelay+amix 混音
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-v", "error", "-nostdin"]);
-    let mut filters: Vec<String> = Vec::new();
-    let mut mix: Vec<String> = Vec::new();
-    if items.len() == 1 {
-        let (path, _, src_in, dur) = (&items[0].0, &items[0].1, &items[0].2, &items[0].3);
-        cmd.args([
-            "-ss",
-            &format!("{src_in:.3}"),
-            "-t",
-            &format!("{dur:.3}"),
-            "-i",
-            path,
-        ]);
-        filters.push("[0:a]aresample=16000,pan=mono[c0]".to_string());
-        cmd.args(["-map", "[c0]", "-ar", "16000", "-ac", "1"]);
-    } else {
-        for (i, (path, _start, src_in, dur)) in items.iter().enumerate() {
-            cmd.args([
-                "-ss",
-                &format!("{src_in:.3}"),
-                "-t",
-                &format!("{dur:.3}"),
-                "-i",
-                path,
-            ]);
-            let ms = 0; // 各片段按素材内裁剪,延迟用 adelay 放到 filter 里按时间轴起点
-            let _ = ms;
-            let start_ms = items[i].1;
-            filters.push(format!(
-                "[{i}:a]aresample=16000,pan=mono,adelay={start_ms}|{start_ms}[a{i}]"
-            ));
-            mix.push(format!("[a{i}]"));
-        }
-        filters.push(format!(
-            "{}amix=inputs={}:normalize=0[cm]",
-            mix.join(""),
-            mix.len()
-        ));
-        cmd.args([
-            "-filter_complex",
-            &filters.join("\n"),
-            "-map",
-            "[cm]",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-        ]);
+    let mut args = veditor_export::compile_ffmpeg_cmd(doc, &params);
+    if !args.windows(2).any(|w| w[0] == "-map" && w[1] == "[aout]") {
+        return Err("时间轴没有可用的音频，请检查素材与轨道静音设置".into());
     }
-    cmd.arg(&out);
-    let st = cmd.status().map_err(|e| e.to_string())?;
-    if !st.success() || !out.exists() {
-        return Err("时间线音频混音失败".into());
-    }
-    Ok(out)
+    args.splice(
+        args.len() - 1..args.len() - 1,
+        ["-ar", "16000", "-ac", "1"].map(String::from),
+    );
+    Ok(args)
 }
 
-/// 整条时间线 AI 识别:混音全部音频片段 → whisper/静音切分 → 生成字幕。
+/// 主画面字幕只听主轨原声，避免把配乐和后加的旁白当作对白。
+pub(crate) fn story_audio(
+    doc: &veditor_core::Document,
+    out: PathBuf,
+) -> Result<Vec<String>, String> {
+    let main = crate::storyboard::main_track(doc).ok_or("请先添加含原声的镜头")?;
+    let mut source = doc.clone();
+    source.tracks.retain(|t| t.id == main.id);
+    source.clips.retain(|c| c.track_id == main.id);
+    timeline_audio(&source, out)
+}
+
+fn check_caption_revision(inner: &crate::state::Inner, version: &str) -> Result<(), String> {
+    crate::rough_cut::check_revision(inner, version)
+        .map_err(|_| "工程已变化，请重新识别字幕".to_string())?;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn apply_story_captions(
+    revision: String,
+    replace: Option<bool>,
+    mixdown: Option<bool>,
+    cues: Vec<veditor_core::SubtitleCue>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut inner = state.inner.lock().unwrap();
+    check_caption_revision(&inner, &revision)?;
+    if !inner.doc.subtitles.cues.is_empty() && replace != Some(true) {
+        return Err("已有字幕，请先核对替换范围".into());
+    }
+    let main = crate::storyboard::main_track(&inner.doc);
+    let end = inner
+        .doc
+        .clips
+        .iter()
+        .filter(|c| mixdown == Some(true) || main.is_some_and(|t| t.id == c.track_id))
+        .map(|c| c.start + c.duration)
+        .max()
+        .unwrap_or(0);
+    if cues.is_empty()
+        || cues.iter().any(|cue| {
+            cue.text.trim().is_empty() || cue.start < 0 || cue.end <= cue.start || cue.end > end
+        })
+        || cues.windows(2).any(|p| p[0].start > p[1].start)
+    {
+        return Err("请检查字幕内容和起止时间".into());
+    }
+    inner.exec(Box::new(veditor_core::SetSubtitleCues::new(cues)));
+    Ok(())
+}
+
 #[tauri::command(async)]
-pub(crate) fn transcribe_timeline(state: State<'_, AppState>) -> Result<AsrResult, String> {
-    let wav = build_timeline_mixdown(&state)?;
-    let r = transcribe_media(&wav, None, None, None)?;
+pub(crate) async fn transcribe_timeline(
+    model_id: Option<String>,
+    language: Option<String>,
+    replace: bool,
+    draft_revision: Option<String>,
+    mixdown: Option<bool>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AsrResult, String> {
+    transcribe_timeline_native(
+        model_id,
+        language,
+        replace,
+        draft_revision,
+        mixdown,
+        Some(app),
+        state,
+    )
+    .await
+}
+
+pub(crate) async fn transcribe_timeline_native(
+    model_id: Option<String>,
+    language: Option<String>,
+    replace: bool,
+    draft_revision: Option<String>,
+    mixdown: Option<bool>,
+    app: Option<tauri::AppHandle>,
+    state: State<'_, AppState>,
+) -> Result<AsrResult, String> {
+    use std::sync::atomic::Ordering;
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return Err("上一次识别尚未结束".into());
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::SeqCst)
+        }
+    }
+    let _guard = Guard;
+    ASR_CANCEL.store(false, Ordering::SeqCst);
+    let snapshot = {
+        let inner = state.inner.lock().unwrap();
+        if let Some(version) = &draft_revision {
+            check_caption_revision(&inner, version)?;
+        }
+        inner.doc.clone()
+    };
+    if !snapshot.subtitles.cues.is_empty() && !replace {
+        return Err("已有字幕，请确认后重新识别".into());
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let wav = std::env::temp_dir().join(format!("mircut-asr-{}-{nonce}.wav", std::process::id()));
+    let args = if draft_revision.is_some() && mixdown != Some(true) {
+        story_audio(&snapshot, wav.clone())?
+    } else {
+        timeline_audio(&snapshot, wav.clone())?
+    };
+    let work = async {
+        tauri::async_runtime::spawn_blocking(move || veditor_export::run_export(&args))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if ASR_CANCEL.load(Ordering::SeqCst) {
+            return Err("已取消识别".into());
+        }
+        transcribe_native(
+            wav.to_string_lossy().into_owned(),
+            model_id,
+            language,
+            app,
+            state.clone(),
+        )
+        .await
+    }
+    .await;
     let _ = std::fs::remove_file(wav);
-    Ok(r)
+    let mut result = work?;
+    if result.cancelled || ASR_CANCEL.load(Ordering::SeqCst) {
+        return Err("已取消识别".into());
+    }
+    if result.engine == "silence" {
+        return Err("语音模型不可用，请先下载或检查 Whisper 模型".into());
+    }
+    let end = snapshot
+        .clips
+        .iter()
+        .map(|c| c.start + c.duration)
+        .max()
+        .unwrap_or(0);
+    let tps = snapshot.timebase.num as f64 / snapshot.timebase.den.max(1) as f64;
+    let tick = |s: f64| ((s * tps).round() as i64).clamp(0, end);
+    result.segments.retain(|s| {
+        !matches!(s.text.trim(), "" | "[BLANK_AUDIO]") && tick(s.end_secs) > tick(s.start_secs)
+    });
+    if result.segments.is_empty() {
+        return Err("未检测到语音，原字幕已保留".into());
+    }
+    if let Some(version) = draft_revision {
+        check_caption_revision(&state.inner.lock().unwrap(), &version)?;
+        return Ok(result);
+    }
+    let cues = result
+        .segments
+        .iter()
+        .map(|s| veditor_core::SubtitleCue {
+            start: tick(s.start_secs),
+            end: tick(s.end_secs),
+            text: s.text.clone(),
+        })
+        .collect();
+    let mut inner = state.inner.lock().unwrap();
+    if inner.doc != snapshot {
+        return Err("识别期间工程发生变化，请重新识别。原字幕已保留".into());
+    }
+    inner.exec(Box::new(veditor_core::SetSubtitleCues::new(cues)));
+    Ok(result)
 }
 #[tauri::command]
 pub(crate) fn apply_subtitle_segments(
@@ -363,4 +493,62 @@ pub(crate) fn export_ass(path: String, state: State<'_, AppState>) -> Result<(),
     let style = inner.doc.subtitles.style.clone();
     let ass = veditor_core::to_ass(&inner.doc.subtitles.cues, &style, tps, (1920, 1080));
     std::fs::write(&path, ass).map_err(|e| e.to_string())
+}
+
+/// 校对面板整批提交，不覆盖识别任务或另一窗口刚生成的字幕。
+#[tauri::command]
+pub(crate) fn edit_subtitle_cues(
+    expected: Vec<veditor_core::SubtitleCue>,
+    next: Vec<veditor_core::SubtitleCue>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut inner = state.inner.lock().unwrap();
+    if expected != inner.doc.subtitles.cues {
+        return Err("字幕已变化，请重新校对".into());
+    }
+    if next == expected {
+        return Ok(());
+    }
+    if next
+        .iter()
+        .any(|c| c.start < 0 || c.end <= c.start || c.text.trim().is_empty())
+        || next.windows(2).any(|w| w[1].start < w[0].start)
+    {
+        return Err("请检查字幕内容、时间和顺序".into());
+    }
+    let mut edits: Vec<Box<dyn veditor_core::Command>> = vec![];
+    for (i, old) in expected.iter().enumerate() {
+        if next.iter().any(|c| c.start == old.start) {
+            continue;
+        }
+        for c in inner
+            .doc
+            .clips
+            .iter()
+            .filter(|c| c.start == old.start && crate::dubbing::voice(&inner.doc, c))
+        {
+            if expected.len() != next.len() {
+                return Err("此句有对应旁白，请先在时间轴移除配音，再合并或删除".into());
+            }
+            let at = next[i].start;
+            if inner.doc.track(&c.track_id).is_none_or(|t| t.locked)
+                || inner.doc.clips.iter().any(|x| {
+                    x.id != c.id
+                        && x.track_id == c.track_id
+                        && x.start < at + c.duration
+                        && x.end() > at
+                })
+            {
+                return Err("对应配音已锁定或会与其他片段重叠".into());
+            }
+            edits.push(Box::new(veditor_core::MoveClip::new(
+                c.id.clone(),
+                at,
+                c.track_id.clone(),
+            )));
+        }
+    }
+    edits.push(Box::new(veditor_core::SetSubtitleCues::new(next)));
+    inner.exec(Box::new(veditor_core::Compound::new("校对字幕", edits)));
+    Ok(())
 }

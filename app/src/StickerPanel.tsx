@@ -78,24 +78,20 @@ function StickerPanelInner({ doc, onAddToTimeline, onRefresh }: Props) {
   }
 
   return (
-    <div style={{ padding: 12, fontSize: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-      <div style={{ display: "flex", gap: 6 }}>
-        <button className="btn" onClick={onImportImage}>导入图片贴纸…</button>
+    <div className="tool-page sticker-tools">
+      <div className="tool-buttons">
+        <button className="btn tool-action" onClick={onImportImage}>导入图片贴纸…</button>
         <button className="btn" onClick={onExportPack}>导出贴纸包</button>
       </div>
       <div style={{ color: "var(--text-dim)" }}>{status}</div>
 
       {/* 图片素材 → 点击放到播放头 / 拖拽到时间轴 */}
       <div>
-        <div style={{ color: "var(--text-dim)", marginBottom: 4 }}>
-          图片素材(单击放到播放头,或拖拽到时间轴;3 秒定格,可裁剪/加动画)
-        </div>
-        {imageAssets.length === 0 && (
-          <div style={{ color: "var(--text-dim)" }}>暂无图片素材:顶部"导入"或上方按钮添加</div>
-        )}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+        <h3>图片素材{imageAssets.length > 0 && <small>(单击放到播放头，或拖到时间轴)</small>}</h3>
+        {!imageAssets.length && <p className="tool-note">导入图片后，在这里选择贴纸。</p>}
+        <div className="sticker-grid">
           {imageAssets.map((a) => (
-            <div
+            <button type="button"
               key={a.id}
               className="asset-card"
               draggable
@@ -108,10 +104,8 @@ function StickerPanelInner({ doc, onAddToTimeline, onRefresh }: Props) {
               style={{ cursor: "grab" }}
             >
               <StickerThumb path={a.path} />
-              <div style={{ fontSize: 10, color: "var(--text)", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {a.name ?? a.path.split("/").pop()}
-              </div>
-            </div>
+              <span>{a.name ?? a.path.split("/").pop()}</span>
+            </button>
           ))}
         </div>
       </div>

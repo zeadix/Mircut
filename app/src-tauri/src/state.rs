@@ -2,6 +2,28 @@
 use veditor_core::{Clip, Command, CommandStack, Document, Track, TrackKind};
 use veditor_render::{ProxyRenderer, Renderer};
 
+// 桌面 IPC 仍由 Tauri 注入托管状态。原生命令也可在隔离的草稿上复用。
+pub(crate) struct EditorState<'a, T>(pub &'a T);
+impl<T> Clone for EditorState<'_, T> {
+    fn clone(&self) -> Self {
+        Self(self.0)
+    }
+}
+impl<T> std::ops::Deref for EditorState<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0
+    }
+}
+impl<'a, 'de: 'a, T: Send + Sync + 'static, R: tauri::Runtime> tauri::ipc::CommandArg<'de, R>
+    for EditorState<'a, T>
+{
+    fn from_command(cmd: tauri::ipc::CommandItem<'de, R>) -> Result<Self, tauri::ipc::InvokeError> {
+        let state: tauri::State<'a, T> = tauri::ipc::CommandArg::from_command(cmd)?;
+        Ok(Self(state.inner()))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct AppState {
     pub(crate) inner: std::sync::Mutex<Inner>,
@@ -9,6 +31,9 @@ pub(crate) struct AppState {
 
 #[derive(Default)]
 pub(crate) struct Inner {
+    pub(crate) isolated: bool,
+    pub(crate) saved_revision: Option<String>,
+    pub(crate) generated: Option<std::path::PathBuf>,
     pub(crate) doc: Document,
     pub(crate) stack: CommandStack,
     pub(crate) renderer: Option<ProxyRenderer>,
@@ -18,6 +43,7 @@ pub(crate) struct Inner {
     pub(crate) render_mode: RenderMode,
     /// 首次 get_document 后 realtime 已同步。
     pub(crate) rt_synced: bool,
+    pub(crate) snapshot_failed: std::sync::atomic::AtomicBool,
     /// 项目文件路径(保存后有效)。
     pub(crate) project_path: Option<std::path::PathBuf>,
 }
@@ -62,19 +88,11 @@ pub(crate) fn push_recent(path: &str) {
 /// File 轨块级修正项。
 #[derive(Debug, Clone)]
 pub(crate) enum FileFixup {
-    Move {
-        id: String,
-        start: i64,
-    },
-    Trim {
-        id: String,
-        start: i64,
-        duration: i64,
-    },
+    Move { id: String, start: i64 },
 }
 
 /// File 轨块级修正(就地应用到 doc):
-/// 1) 音频块与视频块按同素材最近起点配对,音频对齐视频的 start/duration;
+/// 1) 只组合区间完全相同的音视频,旧工程不猜测配对;
 /// 2) 块按起点排序扫描,与前一块重叠的块级联右移(视频+音频一起移动,保持配对)。
 ///
 /// anchor_ids 中的块位置固定不动(被移动/新插入的块保位)。
@@ -88,84 +106,31 @@ pub(crate) fn file_track_fixup(
     if doc.track(track_id).map(|t| t.kind) != Some(TrackKind::File) {
         return fixups;
     }
-    // 1) 音频对齐视频(同素材最近起点配对,视频为基准)
-    let vid_ids: Vec<String> = doc
+    // 锚块优先匹配同次移动的原声，避免拖到同素材另一个剪点后串音。
+    let mut used_audio = Vec::new();
+    let mut blocks = Vec::new();
+    for v in doc
         .clips
         .iter()
-        .filter(|c| {
-            c.track_id == track_id
-                && (c.lane == Some(veditor_core::Lane::Video) || c.lane.is_none())
-        })
-        .map(|c| c.id.clone())
-        .collect();
-    let mut used_audio: Vec<String> = Vec::new();
-    for vid in &vid_ids {
-        let (v_asset, v_start, v_dur) = {
-            let v = doc.clip(vid).unwrap();
-            (v.asset.asset_id.clone(), v.start, v.duration)
-        };
-        let best = doc
-            .clips
-            .iter()
-            .filter(|a| {
-                a.track_id == track_id
-                    && a.lane == Some(veditor_core::Lane::Audio)
-                    && a.asset.asset_id == v_asset
-                    && !used_audio.contains(&a.id)
-            })
-            .min_by_key(|a| (a.start - v_start).abs())
-            .map(|a| a.id.clone());
-        let Some(aid) = best else {
-            continue;
-        };
-        used_audio.push(aid.clone());
-        let (a_start, a_dur) = {
-            let a = doc.clip(&aid).unwrap();
-            (a.start, a.duration)
-        };
-        if a_start != v_start {
-            if let Some(a) = doc.clips.iter_mut().find(|c| c.id == *aid) {
-                a.start = v_start;
-            }
-            fixups.push(FileFixup::Move {
-                id: aid.clone(),
-                start: v_start,
-            });
-        }
-        if a_dur != v_dur {
-            if let Some(a) = doc.clips.iter_mut().find(|c| c.id == *aid) {
-                a.duration = v_dur;
-            }
-            fixups.push(FileFixup::Trim {
-                id: aid.clone(),
-                start: v_start,
-                duration: v_dur,
-            });
-        }
-    }
-    // 2) 块级重叠级联(视频块为块代表;纯音频块(音乐/分离音频)同样参与,
-    //    否则被移动块压住时永远不让位 -> 相互覆盖)。
-    // 锚块(被移动/新插入)保位;末端越过锚起点的其他块从锚末端开始
-    // 级联贴齐(收尾相接);完全在锚之前的块原样保留;
-    // 无锚时全部块做前向消重叠(通用整理)。
-    let mut blocks: Vec<(Option<String>, Option<String>, i64, i64)> = Vec::new();
-    for vid in &vid_ids {
-        let (v_start, v_dur, v_asset) = {
-            let v = doc.clip(vid).unwrap();
-            (v.start, v.duration, v.asset.asset_id.clone())
-        };
+        .filter(|c| c.track_id == track_id && c.lane != Some(veditor_core::Lane::Audio))
+    {
         let aid = doc
             .clips
             .iter()
             .find(|a| {
                 a.track_id == track_id
                     && a.lane == Some(veditor_core::Lane::Audio)
-                    && a.asset.asset_id == v_asset
-                    && a.start == v_start
-                    && used_audio.contains(&a.id)
+                    && a.asset.asset_id == v.asset.asset_id
+                    && a.start == v.start
+                    && a.duration == v.duration
+                    && anchor_ids.contains(&a.id) == anchor_ids.contains(&v.id)
+                    && !used_audio.contains(&a.id)
             })
             .map(|a| a.id.clone());
-        blocks.push((Some(vid.clone()), aid, v_start, v_dur));
+        if let Some(id) = aid.as_ref() {
+            used_audio.push(id.clone());
+        }
+        blocks.push((Some(v.id.clone()), aid, v.start, v.duration));
     }
     // 纯音频块:未被任何视频配对占用的音频 clip(视频块列表之外的独立块)
     for a in doc
@@ -254,18 +219,18 @@ pub(crate) fn file_track_fixup_commands(
                 Box::new(veditor_core::MoveClip::new(id, start, track_id.to_string()))
                     as Box<dyn Command>
             }
-            FileFixup::Trim {
-                id,
-                start,
-                duration,
-            } => {
-                Box::new(veditor_core::TrimClip::new(id, start, duration, 0.0)) as Box<dyn Command>
-            }
         })
         .collect()
 }
 
 impl Inner {
+    pub(crate) fn generated_dir(&self, name: &str) -> Result<std::path::PathBuf, String> {
+        match &self.generated {
+            Some(folder) => Ok(folder.clone()),
+            None => crate::ai::generated_dir(name),
+        }
+    }
+
     /// 磁吸推挤:对指定轨道消重叠(moved 保位),生成追加 MoveClip 命令。
     /// 返回是否有变更。
     pub(crate) fn schedule_track(&mut self, track_id: &str, moved_id: Option<&str>) -> bool {
@@ -343,6 +308,7 @@ impl Inner {
     /// 全轨道整理(启动/打开工程恢复脏数据用,不进撤销栈)。
     /// File 轨:块级整理(音视频配对对齐 + 块重叠级联);
     /// 普通轨:lane 级贪心消重叠。
+    #[cfg(test)]
     pub(crate) fn schedule_all_tracks_silent(&mut self) {
         let track_ids: Vec<String> = self.doc.tracks.iter().map(|t| t.id.clone()).collect();
         for tid in track_ids {
@@ -379,57 +345,27 @@ impl Inner {
         }
     }
 
-    /// 崩溃恢复:启动时若存在自动快照则载入。
-    pub(crate) fn try_restore(&mut self) -> bool {
-        let p = autosave_path();
-        if !p.exists() {
-            return false;
-        }
-        match std::fs::read_to_string(&p)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Document>(&s).ok())
-        {
-            Some(mut doc) => {
-                crate::migrate::migrate_legacy_overlays(&mut doc);
-                self.doc = doc;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// 写自动快照(覆盖写,失败静默——不能因快照失败阻塞编辑)。
-    /// 测试环境跳过:防止单测污染用户真实 ~/.veditor/autosave.json。
+    /// 快照失败不打断编辑，通过工程状态栏提示。
     pub(crate) fn autosave(&self) {
-        #[cfg(test)]
-        {
-            // 测试环境跳过:防止单测污染用户真实 ~/.veditor/autosave.json
-        }
         #[cfg(not(test))]
-        {
+        if !self.isolated {
             let path = autosave_path();
-            let Some(parent) = path.parent() else {
-                return;
-            };
-            if std::fs::create_dir_all(parent).is_err() {
-                return;
-            }
-            if let Ok(json) = serde_json::to_string(&self.doc) {
-                let tmp = path.with_extension("json.tmp");
-                if std::fs::write(&tmp, json).is_ok() {
-                    let _ = std::fs::rename(&tmp, path);
-                }
-            }
+            let ok = path
+                .parent()
+                .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+                && crate::project::write_document(&path, &self.doc).is_ok();
+            self.snapshot_failed
+                .store(!ok, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     pub(crate) fn ensure(&mut self) {
         if self.renderer.is_none() {
-            let restored = self.try_restore();
-            if restored {
-                // 旧文档迁移到文件轨道模型 + 整理历史重叠(不进撤销栈)
-                self.doc.migrate_to_file_tracks();
-                self.schedule_all_tracks_silent();
+            // 恢复副本与手动打开共用解析、路径解析和迁移逻辑。
+            if !self.isolated {
+                if let Ok(restored) = crate::project::read_project(&autosave_path()) {
+                    self.doc = restored;
+                }
             }
             if self.doc.tracks.is_empty() {
                 self.doc.tracks.push(Track {
@@ -444,6 +380,15 @@ impl Inner {
                     image_on: true,
                     text_on: true,
                 });
+            }
+            // Track even changes to an empty project's settings before an update.
+            if !self.isolated
+                && self.project_path.is_none()
+                && self.doc.assets.is_empty()
+                && self.doc.clips.is_empty()
+                && self.doc.subtitles.cues.is_empty()
+            {
+                self.saved_revision = crate::rough_cut::revision(self).ok();
             }
             let r = ProxyRenderer::new(
                 self.doc.clone(),

@@ -447,6 +447,18 @@ impl Document {
         v
     }
 
+    /// 分镜、原声识别和合成共用的底层画面。文字虽然占用视频通道，但不是镜头。
+    pub fn main_picture_track(&self) -> Option<&Track> {
+        self.tracks.iter().rev().find(|t| {
+            !t.hidden
+                && t.kind != TrackKind::Audio
+                && self
+                    .clips
+                    .iter()
+                    .any(|c| c.track_id == t.id && c.lane != Some(Lane::Audio) && c.text.is_none())
+        })
+    }
+
     /// 轨道上指定 lane 的片段(File 轨分块;普通轨按 kind 推导)。
     pub fn clips_on_lane(&self, track_id: &str, lane: Lane) -> Vec<&Clip> {
         let track_kind = self.track(track_id).map(|t| t.kind);
@@ -464,86 +476,61 @@ impl Document {
         v
     }
 
-    /// 旧文档迁移:Video/Audio 轨两两合并为 File 轨(视频轨+其分离音频)。
-    /// 幂等:已含 File 轨或无旧轨则不动。
+    /// 只合并可以逐段确认原声的单组旧轨。独立音轨保留 ID、顺序和开关。
     pub fn migrate_to_file_tracks(&mut self) {
-        if self.tracks.iter().any(|t| t.kind == TrackKind::File) {
+        if self.tracks.iter().all(|t| t.kind == TrackKind::File) {
             return;
         }
-        let old_tracks = std::mem::take(&mut self.tracks);
-        let mut new_tracks: Vec<Track> = Vec::new();
-        // 视频轨依次变 File 轨
-        for t in old_tracks.iter().filter(|t| t.kind == TrackKind::Video) {
-            new_tracks.push(Track {
-                id: t.id.clone(),
-                kind: TrackKind::File,
-                name: t.name.clone(),
-                locked: t.locked,
-                hidden: t.hidden,
-                muted: t.muted,
-                video_on: true,
-                audio_on: true,
-                image_on: true,
-                text_on: true,
-            });
-        }
-        // 音频轨:并入最后一条 File 轨的 Audio lane(无 File 轨则自建一条)
-        let audio_tracks: Vec<&Track> = old_tracks
-            .iter()
-            .filter(|t| t.kind == TrackKind::Audio)
-            .collect();
-        if !audio_tracks.is_empty() && new_tracks.is_empty() {
-            new_tracks.push(Track {
-                id: "f1".into(),
-                kind: TrackKind::File,
-                name: "图层 1".into(),
-                locked: false,
-                hidden: false,
-                muted: false,
-                video_on: true,
-                audio_on: true,
-                image_on: true,
-                text_on: true,
-            });
-        }
-        for (i, at) in audio_tracks.iter().enumerate() {
-            let target = if new_tracks.is_empty() {
-                None
-            } else {
-                new_tracks.last().map(|t| t.id.clone())
+        let pair = (|| {
+            if self.tracks.len() != 2 {
+                return None;
+            }
+            let video = self.tracks.iter().find(|t| t.kind == TrackKind::Video)?;
+            let audio = self.tracks.iter().find(|t| t.kind == TrackKind::Audio)?;
+            if video.locked != audio.locked
+                || video.muted != audio.muted
+                || video.hidden != audio.hidden
+                || video.audio_on != audio.audio_on
+            {
+                return None;
+            }
+            let pictures = self.clips_on_lane(&video.id, Lane::Video);
+            let sounds = self.clips_on_lane(&audio.id, Lane::Audio);
+            if pictures.is_empty()
+                || pictures.len() != sounds.len()
+                || pictures.len() + sounds.len() != self.clips.len()
+                || pictures.windows(2).any(|p| p[0].end() > p[1].start)
+                || !pictures.iter().zip(sounds).all(|(v, a)| {
+                    v.text.is_none()
+                        && v.start == a.start
+                        && v.duration == a.duration
+                        && v.asset == a.asset
+                        && v.speed == a.speed
+                        && v.fx.speed == a.fx.speed
+                })
+            {
+                return None;
+            }
+            Some((audio.id.clone(), video.id.clone()))
+        })();
+        for track in &mut self.tracks {
+            let lane = match track.kind {
+                TrackKind::Video => Lane::Video,
+                TrackKind::Audio => Lane::Audio,
+                TrackKind::File => continue,
             };
-            let target = target.unwrap_or_else(|| format!("f{}", i + 1));
-            // 该音频轨的片段改挂目标 File 轨 Audio lane
-            for c in self.clips.iter_mut() {
-                if c.track_id == at.id {
-                    c.track_id = target.clone();
-                    c.lane = Some(Lane::Audio);
+            for clip in self.clips.iter_mut().filter(|c| c.track_id == track.id) {
+                clip.lane.get_or_insert(lane);
+                if let Some((from, to)) = &pair {
+                    if clip.track_id == *from {
+                        clip.track_id.clone_from(to);
+                    }
                 }
             }
-            // 若是自建轨且不存在则补
-            if !new_tracks.iter().any(|t| t.id == target) {
-                new_tracks.push(Track {
-                    id: target,
-                    kind: TrackKind::File,
-                    name: format!("图层 {}", new_tracks.len() + 1),
-                    locked: at.locked,
-                    hidden: at.hidden,
-                    muted: at.muted,
-                    video_on: true,
-                    audio_on: true,
-                    image_on: true,
-                    text_on: true,
-                });
-            }
+            track.kind = TrackKind::File;
         }
-        self.tracks = new_tracks;
-        // 归一化:File 轨上 lane=None 的片段视为视频块(Video);
-        // 音频轨并入的片段已在上面标为 Audio
-        let file_track_ids: Vec<String> = self.tracks.iter().map(|t| t.id.clone()).collect();
-        for c in self.clips.iter_mut() {
-            if c.lane.is_none() && file_track_ids.contains(&c.track_id) {
-                c.lane = Some(Lane::Video);
-            }
+        if let Some((from, _)) = pair {
+            self.tracks.retain(|t| t.id != from);
         }
     }
 }
@@ -575,7 +562,7 @@ impl Command for AddClip {
 /// 具体命令:移除片段。
 pub struct RemoveClip {
     pub clip_id: String,
-    removed: Option<Clip>,
+    removed: Option<(usize, Clip)>,
 }
 
 impl RemoveClip {
@@ -592,12 +579,15 @@ impl Command for RemoveClip {
         "删除片段"
     }
     fn apply(&mut self, doc: &mut Document) {
-        self.removed = doc.clips.iter().find(|c| c.id == self.clip_id).cloned();
-        doc.clips.retain(|c| c.id != self.clip_id);
+        self.removed = doc
+            .clips
+            .iter()
+            .position(|c| c.id == self.clip_id)
+            .map(|idx| (idx, doc.clips.remove(idx)));
     }
     fn undo(&mut self, doc: &mut Document) {
-        if let Some(c) = self.removed.take() {
-            doc.clips.push(c);
+        if let Some((index, c)) = self.removed.take() {
+            doc.clips.insert(index.min(doc.clips.len()), c);
         }
     }
 }
@@ -921,7 +911,7 @@ impl Command for SplitClip {
             let c = &doc.clips[idx];
             (self.pos - c.start, c.speed, c.asset.clone())
         };
-        if left_duration <= 0 {
+        if left_duration <= 0 || left_duration >= doc.clips[idx].duration {
             return;
         }
         if self.orig_duration.is_none() {
@@ -931,7 +921,13 @@ impl Command for SplitClip {
         }
         let orig_duration = self.orig_duration.unwrap();
         let orig_source_out = self.orig_source_out.unwrap();
-        let right_id = format!("{}-s{}", self.clip_id, self.pos);
+        let base = format!("{}-s{}", self.clip_id, self.pos);
+        let mut right_id = base.clone();
+        let mut suffix = 1;
+        while doc.clip(&right_id).is_some() {
+            suffix += 1;
+            right_id = format!("{base}-{suffix}");
+        }
         let tb = doc.timebase;
         let left = &mut doc.clips[idx];
         let cut_source_secs = tb.secs(left_duration) * speed;

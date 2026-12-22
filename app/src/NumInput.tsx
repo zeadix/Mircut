@@ -4,15 +4,15 @@ import { useEffect, useRef, useState } from "react";
  * 数值输入框:键入即时应用 + 按住左右拖拽(scrub)调值。
  * - 键入:解析合法即防抖提交(250ms),无需失焦;
  * - 拖拽:在框上按住并横向移动超过 3px 进入 scrub 模式,
- *   每像素 1 个 step(按住 Shift ×10 加速,Alt ×0.1 微调),实时提交;
+ *   每像素 1 个 step(按住 Shift ×10 加速,Alt ×0.1 微调),实时显示数值;
  *   纯点击(未达阈值)= 正常聚焦键入,互不打扰。
- * 提交有节流:拖拽期间每 120ms 至多一次,避免命令/撤销栈刷屏。
+ * 拖动只在松手时提交一次，取消时恢复初始值。
  */
 
 interface Props {
   /// 当前值(数字或其字符串形态)。
   value: number | string;
-  /// 数值提交(键入防抖后 / 拖拽节流中 / 松手终值)。
+  /// 数值提交(键入防抖后 / 松手终值)。
   onCommit: (v: number) => void;
   /// 每像素增量(默认 0.05)。
   step?: number;
@@ -54,7 +54,11 @@ export default function NumInput({
   const ref = useRef<HTMLInputElement>(null);
   const [text, setText] = useState(fmt(typeof value === "number" ? value : parse(String(value)) || 0));
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastCommitRef = useRef(0);
+  const cancelPending = () => {
+    if (debounceRef.current !== null) clearTimeout(debounceRef.current);
+    debounceRef.current = null;
+  };
+  useEffect(() => cancelPending, []);
   const dragRef = useRef<{ x0: number; v0: number; scrubbing: boolean; id: number } | null>(null);
   const justScrubbedRef = useRef(false);
   const [scrubbing, setScrubbing] = useState(false);
@@ -70,16 +74,8 @@ export default function NumInput({
 
   const commit = (v: number) => {
     const c = clamp(Number(v.toFixed(6)));
-    lastCommitRef.current = Date.now();
+    cancelPending();
     onCommit(c);
-  };
-
-  const commitSoon = (v: number, immediate = false) => {
-    const c = clamp(v);
-    setText(fmt(c));
-    if (immediate || Date.now() - lastCommitRef.current > 120) {
-      commit(c);
-    }
   };
 
   function onPointerDown(e: React.PointerEvent<HTMLInputElement>) {
@@ -107,11 +103,12 @@ export default function NumInput({
       // 进入 scrub:失焦 + 防选中,本次拖拽不再当点击
       d.scrubbing = true;
       setScrubbing(true);
+      cancelPending();
       ref.current?.blur();
     }
     e.preventDefault();
     const mult = e.shiftKey ? 10 : e.altKey ? 0.1 : 1;
-    commitSoon(d.v0 + dx * step * mult);
+    setText(fmt(clamp(d.v0 + dx * step * mult)));
   }
 
   function onPointerUp(e: React.PointerEvent<HTMLInputElement>) {
@@ -126,9 +123,8 @@ export default function NumInput({
     if (d.scrubbing) {
       setScrubbing(false);
       justScrubbedRef.current = true;
-      // 终值提交(节流可能吞掉最后一次)
-      const v0 = parse(text);
-      if (Number.isFinite(v0)) commit(v0);
+      const final = parse(e.currentTarget.value);
+      if (Number.isFinite(final) && final !== d.v0) commit(final);
       setTimeout(() => (justScrubbedRef.current = false), 60);
     }
   }
@@ -147,20 +143,31 @@ export default function NumInput({
       value={text}
       onChange={(e) => {
         setText(e.target.value);
-        if (debounceRef.current) clearTimeout(debounceRef.current);
+        cancelPending();
         const raw = e.target.value;
         debounceRef.current = setTimeout(() => {
+          debounceRef.current = null;
           const v = parse(raw);
           if (Number.isFinite(v)) commit(v);
         }, 250);
       }}
       onBlur={() => {
+        if (debounceRef.current === null) return;
+        cancelPending();
         const v = parse(text);
         if (Number.isFinite(v)) commit(v);
       }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onPointerCancel={() => {
+        const drag = dragRef.current;
+        dragRef.current = null;
+        if (drag?.scrubbing) {
+          setText(fmt(drag.v0));
+          setScrubbing(false);
+        }
+      }}
       onClick={(e) => {
         // 拖拽结束后的合成点击不再聚焦
         if (justScrubbedRef.current) {

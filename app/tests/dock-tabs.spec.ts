@@ -4,6 +4,10 @@ import { test, expect } from "@playwright/test";
 /// 拖出浮动窗口(内建 float)/ 边缘整列停靠。flexlayout 拖拽为自实现
 /// 鼠标事件(非 HTML5 DnD),WebKitGTK 下无需 pointer 策略补丁。
 
+test.beforeEach(async ({page}) => {
+  await page.addInitScript(() => localStorage.setItem("mircut-layout-kind", "dock"));
+});
+
 const tab = (page: import("@playwright/test").Page, text: string) =>
   page.locator(".flexlayout__tab_button", { hasText: text }).first();
 
@@ -143,7 +147,8 @@ test("拖到网格边缘:显示放置提示且整列停靠", async ({ page }) =>
   const tb = (await tab(page, "属性面板").boundingBox())!;
   await page.mouse.move(tb.x + 30, tb.y + 8);
   await page.mouse.down();
-  await page.mouse.move(15, 450, { steps: 12 });
+  const dock=(await page.locator(".dock-host").boundingBox())!;
+  await page.mouse.move(dock.x+12, dock.y+dock.height/2, { steps: 12 });
   await page.waitForTimeout(300);
   // 放置提示可见(drag_rect 高亮选区)
   const visible = await page.evaluate(() =>
@@ -156,7 +161,7 @@ test("拖到网格边缘:显示放置提示且整列停靠", async ({ page }) =>
   expect(visible, "边缘拖拽时应显示放置提示").toBe(true);
   await page.mouse.up();
   await page.waitForTimeout(500);
-  // 释放后:属性面板成为左侧整列(高度接近整个 dock 区)
+  // 释放后:属性面板占满上方工作区，下方时间轴保持全宽
   const col = await page.evaluate(() => {
     const t = [...document.querySelectorAll(".flexlayout__tab_button")].find((x) =>
       (x.textContent ?? "").includes("属性面板")
@@ -168,5 +173,5 @@ test("拖到网格边缘:显示放置提示且整列停靠", async ({ page }) =>
   });
   expect(col, "属性面板应在网格中").toBeTruthy();
   expect(col!.x).toBeLessThanOrEqual(10);
-  expect(col!.h).toBeGreaterThan(500);
+  expect(col!.h).toBeGreaterThan(dock.height*0.56);
 });

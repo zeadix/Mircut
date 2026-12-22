@@ -10,7 +10,7 @@ test("冒烟:加载->素材上轨->分割->删除->导出队列", async ({ page 
   await page.goto("/");
 
   // 1. 应用加载:顶栏/媒体库/时间轴可见;导入区 = 导入(文件单/多选)+ 文件夹(批量)
-  await expect(page.locator("header strong")).toHaveText("MirCut");
+  await expect(page.getByRole("button", { name: "返回主页", exact: true })).toHaveText("MirCut");
   await expect(page.locator('[data-veditor-drop="timeline"]')).toBeVisible();
   await expect(page.locator(".asset-card").first()).toBeVisible();
   await expect(page.getByRole("button", { name: "导入" })).toBeVisible();
@@ -38,6 +38,7 @@ test("冒烟:加载->素材上轨->分割->删除->导出队列", async ({ page 
 
   // 6. 导出对话框:打开->加入队列->(mock 立即完成)->显示队列条目
   await page.getByRole("button", { name: "导出", exact: true }).click();
+  await page.getByText("高级设置", { exact: true }).click();
   await expect(page.getByText("导出队列")).toBeVisible();
   await page.getByRole("button", { name: "加入队列", exact: true }).click();
   // mock 导出立即完成,队列应出现"完成"状态条目
@@ -45,12 +46,14 @@ test("冒烟:加载->素材上轨->分割->删除->导出队列", async ({ page 
   await expect(page.locator("text=完成").first()).toBeVisible({ timeout: 5000 });
 });
 
-test("冒烟:工作面板经窗口菜单开关,右栏常显属性", async ({ page }) => {
+test("冒烟:调整显示工程信息，贴纸面板可从视图菜单开关", async ({ page }) => {
   await page.goto("/");
 
-  // 右栏(最后 aside)默认显示属性 Inspector
-  const rightAside = page.locator("aside").last();
-  await expect(rightAside.getByText(/工程$/).or(rightAside.getByText(/工程/).first())).toBeVisible();
+  await page.getByRole("button", { name: "调整", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "工程信息" })).toBeVisible();
+  const summary = page.locator(".inspector-overview");
+  await expect(summary.getByText("分辨率")).toBeVisible();
+  await expect(summary.getByText("1920×1080")).toBeVisible();
 
   // 窗口菜单开关贴纸面板(dock 面板;data-panel 定位)
   await page.getByRole("button", { name: "视图", exact: true }).click();
@@ -89,9 +92,11 @@ test("冒烟:AI 面板(模型管理/抠像/音色)", async ({ page }) => {
   await page.getByRole("menuitem", { name: "字幕" }).click();
   const subPanel = page.locator('[data-panel="subtitle"]');
   await expect(subPanel).toBeVisible();
-  await expect(subPanel.getByText("AI 模型")).toBeVisible();
-  await expect(subPanel.getByText("Whisper base 147MB")).toBeVisible();
-  await expect(subPanel.getByRole("button", { name: "下载" }).first()).toBeVisible();
+  await subPanel.getByText("AI 能力中心").click();
+  const center = page.getByRole("dialog");
+  await expect(center.getByText(/Whisper base/)).toBeVisible();
+  await expect(center.getByRole("button", { name: "下载" }).first()).toBeVisible();
+  await center.getByText("完成").click();
 
   // 2. 右栏属性:视频块 = AI 抠像 + 简单音频区(音量/时差;高级音频项隐藏);
   //    音乐纯音频块 = AI 人声分离(高级音频编辑专属)。
@@ -112,6 +117,7 @@ test("冒烟:AI 面板(模型管理/抠像/音色)", async ({ page }) => {
     }, 5);
   });
   await page.reload();
+  await page.getByRole("button",{name:"素材",exact:true}).click();
   await expect(page.locator(".asset-card").first()).toBeVisible();
   await page.keyboard.press("m"); // 触发 refresh 载入注入文档
   await page.waitForTimeout(500);
@@ -131,7 +137,7 @@ test("冒烟:AI 面板(模型管理/抠像/音色)", async ({ page }) => {
   await rightAside.getByRole("tab", { name: "音频" }).click(); // 音频时差在「音频」标签页
   await expect(rightAside.getByText(/音频时差/)).toBeVisible();
   await expect(rightAside.locator("legend").filter({ hasText: "音频滤镜" })).toHaveCount(0);
-  await rightAside.getByRole("tab", { name: "视频" }).click(); // 回到视频页(后续步骤在其上进行)
+  await rightAside.getByRole("tab", { name: "画面" }).click(); // 回到视频页(后续步骤在其上进行)
 
   // 音乐纯音频块(90-180 ticks = 45-90px):AI 人声分离(高级音频专属)
   await page.mouse.click(cbox.x + 60, cbox.y + 60);
@@ -145,18 +151,18 @@ test("冒烟:AI 面板(模型管理/抠像/音色)", async ({ page }) => {
   await page.getByRole("button", { name: "视图", exact: true }).click();
   await page.getByRole("menuitem", { name: "文字" }).click();
   const textPanel = page.locator('[data-panel="text"]');
-  await expect(textPanel.getByText(/音色\(piper\)/)).toBeVisible();
+  await expect(textPanel.getByRole("button", {name:"本地音色"})).toContainText("华燕");
   const voiceSel = textPanel.locator("button[title*='音色模型']");
   await voiceSel.click();
   await expect(page.locator("[data-select-popup] [data-value]")).toHaveCount(2); // 默认 + mock 音色
   await page.keyboard.press("Escape");});
 
-test("冒烟:主题 token 完整性(暗色默认 + 亮色切换)", async ({ page }) => {
+test("冒烟:主题 token 完整性(亮色默认 + 暗色切换)", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator(".asset-card").first()).toBeVisible();
 
-  // 暗色默认:核心 token 必须已解析(自引用死循环回归门禁)
-  const dark = await page.evaluate(() => {
+  // 亮色默认:核心 token 必须已解析(自引用死循环回归门禁)
+  const light = await page.evaluate(() => {
     const cs = getComputedStyle(document.documentElement);
     return {
       bg: cs.getPropertyValue("--bg").trim(),
@@ -165,30 +171,30 @@ test("冒烟:主题 token 完整性(暗色默认 + 亮色切换)", async ({ page
       theme: document.documentElement.dataset.theme,
     };
   });
-  expect(dark.theme).toBe("dark");
-  expect(dark.bg).toBeTruthy();
-  expect(dark.panel).toBeTruthy();
-  expect(dark.text).toBeTruthy();
+  expect(light.theme).toBe("light");
+  expect(light.bg).toBeTruthy();
+  expect(light.panel).toBeTruthy();
+  expect(light.text).toBeTruthy();
   // 自引用 token 会解析为空 -> 显式断言非空即防回归
 
-  // 切亮色(经设置存储 + 启动应用;子菜单交互由 preview.spec 图像尺寸用例覆盖)
+  // 切暗色(经设置存储 + 启动应用;子菜单交互由 preview.spec 图像尺寸用例覆盖)
   await page.evaluate(() => {
     const s = JSON.parse(localStorage.getItem("veditor-settings") || "{}");
-    s.theme = "light";
+    s.theme = "dark";
     localStorage.setItem("veditor-settings", JSON.stringify(s));
   });
   await page.reload();
   await page.waitForTimeout(800);
-  const light = await page.evaluate(() => ({
+  const dark = await page.evaluate(() => ({
     theme: document.documentElement.dataset.theme,
     bg: getComputedStyle(document.documentElement).getPropertyValue("--bg").trim(),
   }));
-  expect(light.theme).toBe("light");
-  expect(light.bg).not.toBe(dark.bg);
+  expect(dark.theme).toBe("dark");
+  expect(dark.bg).not.toBe(light.bg);
 
   // localStorage 持久化
   const saved = await page.evaluate(() => localStorage.getItem("veditor-theme"));
-  expect(saved).toBe("light");
+  expect(saved).toBe("dark");
 });
 
 test("冒烟:文件轨双块生成 + 视频/音频开关隐藏", async ({ page }) => {

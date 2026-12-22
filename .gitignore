@@ -10,3 +10,6 @@ app/playwright-report/
 
 # Playwright 状态文件(曾误入库)
 test-results/
+
+app/dist-mock/
+__pycache__/

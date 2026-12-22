@@ -2,6 +2,7 @@ import { memo, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import * as api from "./api";
+import ModelCenter from "./ModelCenter";
 import PopupSelect from "./PopupSelect";
 import type { Document } from "./types";
 
@@ -27,7 +28,15 @@ function TextPanelInner({ doc, playheadRef, onSeek, onRefresh }: Props) {
   const [voice, setVoice] = useState("");
 
   useEffect(() => {
-    import("./api").then((m) => m.listTtsVoices().then(setVoices).catch(() => {}));
+    function update(){
+      api.listTtsVoices().then(items=>{
+        setVoices(items)
+        setVoice(old=>items.some(v=>v.id===old)?old:(items[0]?.id??""))
+      }).catch(()=>{})
+    }
+    update()
+    window.addEventListener("local-models-changed",update)
+    return ()=>window.removeEventListener("local-models-changed",update)
   }, []);
 
   const textClips = doc.clips.filter((c) => c.text);
@@ -115,18 +124,18 @@ function TextPanelInner({ doc, playheadRef, onSeek, onRefresh }: Props) {
   }
 
   return (
-    <div style={{ padding: 12, fontSize: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-      <button className="btn" onClick={addText}>+ 在播放头新建文字</button>
-      <button className="btn" onClick={onExportStyles}>导出样式包</button>
+    <div className="tool-page text-tools">
+      <button className="btn tool-action" onClick={addText}>+ 在播放头新建文字</button>
       <div style={{ color: "var(--text-dim)" }}>{status}</div>
 
       {/* 文字片段列表 */}
       <div>
-        <div style={{ color: "var(--text-dim)", marginBottom: 4 }}>
-          文字片段({textClips.length};选中后到属性面板编辑)
+        <div className="tool-section">
+          <h3>文字片段({textClips.length})</h3>
+          <button className="btn sm" onClick={onExportStyles}>导出样式包</button>
         </div>
         {textClips.length === 0 && (
-          <div style={{ color: "var(--text-dim)" }}>暂无文字片段</div>
+          <p className="tool-note">在时间轴选中文字片段，就能编辑内容和样式。</p>
         )}
         {textClips.map((c) => (
           <div key={c.id} className="asset-card" style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -146,36 +155,37 @@ function TextPanelInner({ doc, playheadRef, onSeek, onRefresh }: Props) {
         ))}
       </div>
 
-      <fieldset style={{ borderColor: "var(--border)", marginTop: 4 }}>
+      <fieldset>
         <legend>图文成片</legend>
         <textarea
           className="ti"
           rows={4}
           style={{ width: "100%" }}
-          placeholder="输入文案,按句生成文字片段(每句约 0.35s/字)..."
+          placeholder="输入文案，每句话生成一个文字片段"
           value={articleText}
           onChange={(e) => setArticleText(e.target.value)}
         />
         <button className="btn" style={{ marginTop: 6 }} onClick={onArticleToVideo}>生成图文视频</button>
       </fieldset>
 
-      <fieldset style={{ borderColor: "var(--border)", marginTop: 4 }}>
-        <legend>AI 配音 (TTS)</legend>
+      <fieldset>
+        <legend>文字配音</legend>
+        <ModelCenter/>
         <textarea
           className="ti"
           rows={3}
           style={{ width: "100%" }}
-          placeholder="输入文案,生成配音并导入媒体库..."
+          placeholder="输入旁白，生成的配音会加入素材库"
           value={ttsText}
           onChange={(e) => setTtsText(e.target.value)}
         />
         <label style={{ display: "block", marginBottom: 6 }}>
-          音色(piper):
+          本地音色
           <PopupSelect
             wrapStyle={{ width: "100%" }}
             value={voice}
             onChange={(v) => setVoice(v)}
-            title="音色模型放 ~/.veditor/voices/*.onnx(含同名 .json);空 = piper 默认"
+            title="音色模型放 ~/.veditor/voices/*.onnx(含同名 .json);空 = 首个可用音色"
             options={[
               { value: "", label: "默认" },
               ...voices.map((v) => ({ value: v.id, label: v.name })),

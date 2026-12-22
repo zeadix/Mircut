@@ -21,6 +21,13 @@ pub(crate) struct ModelEntry {
 
 pub(crate) const MODELS: &[ModelEntry] = &[
     ModelEntry {
+        id: crate::scene::MODEL,
+        name: "MobileNet V2",
+        desc: "Vlog 本地场景识别，需 Python 3、OpenCV、NumPy",
+        url: "https://media.githubusercontent.com/media/onnx/models/main/validated/vision/classification/mobilenet/model/mobilenetv2-12.onnx",
+        size: 13_964_571,
+    },
+    ModelEntry {
         id: "ggml-base.bin",
         name: "Whisper base",
         desc: "AI 字幕识别(whisper.cpp,多语言,~148MB)",
@@ -39,14 +46,14 @@ pub(crate) const MODELS: &[ModelEntry] = &[
         name: "Piper 中文音色(华燕 medium)",
         desc: "TTS 配音音色(onnx,~62MB;piper 引擎从 pip 安装 piper-tts)",
         url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/zh/zh_CN/huayan/medium/zh_CN-huayan-medium.onnx",
-        size: 62_000_000,
+        size: 63_201_294,
     },
     ModelEntry {
         id: "piper-zh_CN-huayan-medium.onnx.json",
         name: "Piper 中文音色配置",
-        desc: "上一条音色的配套配置文件(~1MB),两条都要下载",
+        desc: "华燕中文音色配套配置",
         url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/zh/zh_CN/huayan/medium/zh_CN-huayan-medium.onnx.json",
-        size: 1_000_000,
+        size: 4_822,
     },
     ModelEntry {
         id: "rvm_mobilenetv3.onnx",
@@ -60,6 +67,7 @@ pub(crate) const MODELS: &[ModelEntry] = &[
 /// 模型目录。
 pub(crate) fn models_dir() -> std::path::PathBuf {
     std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
         .map(|h| std::path::PathBuf::from(h).join(".veditor/models"))
         .unwrap_or_else(|_| std::env::temp_dir().join("veditor-models"))
 }
@@ -76,10 +84,18 @@ pub(crate) fn list_models() -> Vec<serde_json::Value> {
             let p = dir.join(m.id);
             let downloaded = p.exists()
                 && p.metadata()
-                    .map(|meta| meta.len() >= m.size * 98 / 100)
+                    .map(|meta| {
+                        if m.id.starts_with("piper-") {
+                            meta.len() == m.size
+                        } else {
+                            meta.len() >= m.size * 98 / 100 && meta.len() <= m.size * 102 / 100
+                        }
+                    })
                     .unwrap_or(false);
             let engine_ok = if m.id.starts_with("ggml-") {
                 whisper_ok
+            } else if m.id.starts_with("piper-") {
+                cmd_available("piper")
             } else if m.id.starts_with("rvm_") {
                 cmd_available("rvm-cli")
                     || cmd_available("rvm")
@@ -100,11 +116,31 @@ pub(crate) fn list_models() -> Vec<serde_json::Value> {
 }
 
 fn cmd_available(bin: &str) -> bool {
-    std::process::Command::new("which")
+    std::process::Command::new(if cfg!(windows) { "where" } else { "which" })
         .arg(bin)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+static TRANSFER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn valid_file(entry: &ModelEntry, file: &std::path::Path) -> bool {
+    use sha2::{Digest, Sha256};
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let expected = match entry.id {
+        "piper-zh_CN-huayan-medium.onnx" => {
+            "9929917bf8cabb26fd528ea44d3a6699c11e87317a14765312420be230be0f3d"
+        }
+        "piper-zh_CN-huayan-medium.onnx.json" => {
+            "d521dc45504a8ccc99e325822b35946dd701840bfb07e3dbb31a40929ed6a82b"
+        }
+        crate::scene::MODEL => return crate::scene::verified(file),
+        _ => return meta.len() >= entry.size * 98 / 100 && meta.len() <= entry.size * 102 / 100,
+    };
+    meta.len() == entry.size
+        && std::fs::read(file).is_ok_and(|data| format!("{:x}", Sha256::digest(data)) == expected)
 }
 
 /// 下载模型(流式写盘 + 进度事件;已存在直接成功)。
@@ -116,8 +152,11 @@ pub(crate) fn download_model(app: tauri::AppHandle, id: String) -> Result<(), St
         .ok_or_else(|| format!("未知模型: {id}"))?;
     let dir = models_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _guard = TRANSFER
+        .try_lock()
+        .map_err(|_| "另一项模型下载正在进行，请稍后重试")?;
     let dest = dir.join(entry.id);
-    if dest.exists() {
+    if valid_file(entry, &dest) {
         let _ = tauri::Emitter::emit(
             &app,
             "model-download-progress",
@@ -145,7 +184,7 @@ pub(crate) fn download_model(app: tauri::AppHandle, id: String) -> Result<(), St
             .map_err(|e| e.to_string())?
     } else {
         std::process::Command::new("wget")
-            .args(["-O", "--tries=3", "--timeout=60"])
+            .args(["--tries=3", "--timeout=60", "-O"])
             .arg(&tmp)
             .arg(entry.url)
             .status()
@@ -160,16 +199,9 @@ pub(crate) fn download_model(app: tauri::AppHandle, id: String) -> Result<(), St
         ));
     }
     // 完整性校验:精确字节(±2% 容差,防半截模型;此前"过半"过松)
-    let ok = tmp
-        .metadata()
-        .map(|m| {
-            let len = m.len();
-            len >= entry.size * 98 / 100 && len <= entry.size * 102 / 100
-        })
-        .unwrap_or(false);
-    if !ok {
+    if !valid_file(entry, &tmp) {
         let _ = std::fs::remove_file(&tmp);
-        return Err("下载不完整(大小校验失败),请重试".into());
+        return Err("文件完整性校验失败，请重试".into());
     }
     std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
     let _ = tauri::Emitter::emit(
@@ -195,6 +227,10 @@ fn clean_part_files(dir: &std::path::Path) {
 /// 删除本地模型(释放磁盘)。
 #[tauri::command]
 pub(crate) fn delete_model(id: String, _state: State<'_, AppState>) -> Result<(), String> {
+    if !MODELS.iter().any(|m| m.id == id) {
+        return Err("未知模型".into());
+    }
+    let _guard = TRANSFER.try_lock().map_err(|_| "模型正在下载")?;
     let dest = models_dir().join(&id);
     if dest.exists() {
         std::fs::remove_file(&dest).map_err(|e| e.to_string())?;

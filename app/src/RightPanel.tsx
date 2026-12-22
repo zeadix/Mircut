@@ -3,6 +3,8 @@ import type { Document } from "./types";
 import Inspector from "./Inspector";
 
 interface Props {
+  studio?: boolean;
+  thumbs?: Record<string, string>;
   doc: Document;
   selectedClipIds: string[];
   curveEditIds?: Set<string> | null;
@@ -25,6 +27,7 @@ interface Props {
  * 无选中时显示工程概要。
  */
 function RightPanelInner({
+  studio, thumbs,
   doc,
   selectedClipIds,
   curveEditIds,
@@ -43,7 +46,7 @@ function RightPanelInner({
 
   return (
     <aside style={{ width: "100%", height: "100%", background: "var(--panel)", overflowY: "auto" }}>
-      <Inspector
+      <Inspector studio={studio} thumbs={thumbs}
         doc={doc}
         clip={clip}
         selectedClipIds={selectedClipIds}

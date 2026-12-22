@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, memo } from "react";
-import Counter from "./bits/Counter";
+import { mainShots } from "./story";
+import { VisualAdjustments } from "./VisualAdjustments";
 import * as api from "./api";
 import type { Clip, Document } from "./types";
 import KeyframeEditor from "./KeyframeEditor";
@@ -32,13 +33,15 @@ export const siblingAudioOf = (clip: Clip, doc: Document): Clip | null =>
     (c) =>
       c.id !== clip.id &&
       c.track_id === clip.track_id &&
-      c.lane === "Audio" &&
+      c.lane === "Audio" && c.start===clip.start && c.duration===clip.duration &&
       c.asset.asset_id === clip.asset.asset_id &&
       Math.abs((c.asset.source_in ?? 0) - (clip.asset.source_in ?? 0)) < 1e-6 &&
       Math.abs((c.asset.source_out ?? 0) - (clip.asset.source_out ?? 0)) < 1e-6
   ) ?? null;
 
 interface Props {
+  studio?: boolean;
+  thumbs?: Record<string, string>;
   doc: Document;
   clip: Clip | null;
   /// 多选数量(>1 且 clip 为空时显示批量面板)。
@@ -60,9 +63,8 @@ interface Props {
 }
 
 /// 右侧属性检查器:变速/音量/调色/关键帧/转场。
-function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], curveEditIds = null, onCurveEditEnter, onCurveEditDone, onBatchRemove, onBatchAudio, onRefresh, playheadRef, editingText, onEndTextEdit }: Props) {
+function InspectorInner({ studio, thumbs, doc, clip, selectedCount = 0, selectedClipIds = [], curveEditIds = null, onCurveEditEnter, onCurveEditDone, onBatchRemove, onBatchAudio, onRefresh, playheadRef, editingText, onEndTextEdit }: Props) {
   const tps = doc.timebase.num / doc.timebase.den;
-  // React Bits · Counter:数值滚动展示
   /// 编辑态去重:同一次进入只 autofocus 一次。
   const editingTextApplied = useRef<string | null>(null);
   /// 字号即时提交的防抖 timer。
@@ -289,35 +291,33 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
     if (selectedCount === 0) {
       const durSecs = doc.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0) / tps;
       return (
-        <div style={{ padding: 12, fontSize: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-          <h3 style={{ margin: 0, fontSize: 13 }}>工程</h3>
+        <div className="tool-page inspector-overview">
+          <div className="precision-hint">{doc.clips.length ? "选中时间轴上的片段，在这里调整画面和声音。" : "从素材库添加镜头，开始剪辑。"}</div>
+          {!studio && <h3>工程</h3>}
           <div style={{ display: "flex", justifyContent: "space-between" }}>
             <span style={{ color: "var(--text-dim)" }}>分辨率</span>
             <span>{doc.width ?? 1920}×{doc.height ?? 1080}</span>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between" }}>
             <span style={{ color: "var(--text-dim)" }}>帧率</span>
-            <span><Counter value={tps} digits={2} suffix=" fps" /></span>
+            <span>{tps.toFixed(2)} fps</span>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between" }}>
             <span style={{ color: "var(--text-dim)" }}>时长</span>
-            <span><Counter value={durSecs} digits={2} suffix="s" /></span>
+            <span>{durSecs.toFixed(2)}s</span>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between" }}>
-            <span style={{ color: "var(--text-dim)" }}>片段 / 轨道</span>
-            <span>{doc.clips.length} / {doc.tracks.length}</span>
-          </div>
-          <div style={{ color: "var(--text-dim)", fontSize: 11 }}>
-            点击轨道上的片段查看其属性;工程级设置(字幕/导出)在各自面板与菜单。
+            <span style={{ color: "var(--text-dim)" }}>主画面镜头 / 轨道</span>
+            <span>{mainShots(doc).length} / {doc.tracks.length}</span>
           </div>
         </div>
       );
     }
     if (selectedCount > 1) {
       return (
-        <div style={{ padding: 12, fontSize: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+        <div className="tool-page inspector-overview">
           <h3 style={{ margin: 0, fontSize: 13 }}>已选 {selectedCount} 个片段</h3>
-          <div style={{ color: "var(--text-dim)" }}>批量操作(组合命令,一次撤销)</div>
+          <div className="tool-note">批量调整会合并为一次操作，可一起撤销。</div>
           <button className="btn" onClick={() => void onBatchRemove?.()}>
             批量删除
           </button>
@@ -396,7 +396,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
   const kindTabs: { id: string; label: string }[] =
     kind === "video"
       ? [
-          { id: "video", label: "视频" },
+          { id: "video", label: studio ? "画面" : "视频" },
           ...(audioTarget ? [{ id: "audio", label: "音频" }] : []),
           { id: "speed", label: "速度" },
           { id: "anim", label: "动画" },
@@ -406,7 +406,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
         ? [] // 纯音频块:滤镜/预设/变速/音量同时操作,单列不拆页
         : kind === "image"
           ? [
-              { id: "video", label: "视频" },
+              { id: "video", label: studio ? "画面" : "视频" },
               { id: "anim", label: "动画" },
               { id: "grade", label: "调节" },
             ]
@@ -463,14 +463,14 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
   }
 
   async function addKeyframe(prop: api.KeyframeProp, value = 1.0) {
-    await api.setKeyframe(clip!.id, prop, playheadRef.current - clip!.start, value, "smooth");
+    await api.setKeyframe(clip!.id, prop, Math.max(0, Math.min(clip!.duration, playheadRef.current - clip!.start)), value, "smooth");
     await onRefresh();
   }
 
   /// 音量帧:写入音频目标(视频块 -> 配对音频块;时间基准也用目标块的起点)。
   async function addKeyframeVolume(value = 1.0) {
     if (!audioTarget) return;
-    await api.setKeyframe(audioTarget.id, "volume", playheadRef.current - audioTarget.start, value, "smooth");
+    await api.setKeyframe(audioTarget.id, "volume", Math.max(0,Math.min(audioTarget.duration,playheadRef.current - audioTarget.start)), value, "smooth");
     await onRefresh();
   }
 
@@ -545,8 +545,8 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
   }
 
   return (
-    <div style={{ padding: 12, fontSize: 12, display: "flex", flexDirection: "column", gap: 10 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+    <div className="clip-inspector">
+      <div className="inspector-summary">
         <span className="type-badge" title={kindZh}>
           {kindIcon}
         </span>
@@ -555,16 +555,15 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
             style={{ fontWeight: 700, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
             title={`${clip.id} · ${trackName} · 起点 ${(clip.start / tps).toFixed(2)}s`}
           >
-            {clip.text?.content?.slice(0, 24) || assetOf?.name?.split(/[\\/]/).pop() || clip.id}
+            {clip.text?.content?.slice(0, 24) || (assetOf?.name || assetOf?.path)?.split(/[\\/]/).pop() || clip.id}
           </div>
-          <div style={{ fontSize: 11, color: "var(--text-dim)", fontVariantNumeric: "tabular-nums", marginTop: 1, display: "flex", alignItems: "center", gap: 4, whiteSpace: "nowrap", overflow: "hidden" }}>
-            <span>{clip.id}</span>
-            <span>·</span>
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{trackName}</span>
-            <span style={{ flexShrink: 0 }}>·</span>
-            <span style={{ flexShrink: 0 }}>{kindZh}</span>
-            <span style={{ flexShrink: 0 }}>·</span>
-            <span style={{ flexShrink: 0 }}>起点 {(clip.start / tps).toFixed(2)}s</span>
+          <div className="inspector-meta">
+            <span>{kindZh}</span>
+            <span>· 起点 {(clip.start / tps).toFixed(2)}s</span>
+            <span>· {(clip.duration / tps).toFixed(2)}s</span>
+          </div>
+          <div className="precision-source">
+            <span>{trackName}</span> · <span>{clip.id}</span>
           </div>
         </div>
       </div>
@@ -575,6 +574,17 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
               key={t.id}
               role="tab"
               aria-selected={curTab === t.id}
+              tabIndex={curTab === t.id ? 0 : -1}
+              onKeyDown={event => {
+                if (!["ArrowLeft","ArrowRight","Home","End"].includes(event.key)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                const index = kindTabs.indexOf(t);
+                const next = event.key === "Home" ? 0 : event.key === "End" ? kindTabs.length - 1
+                  : (index + (event.key === "ArrowLeft" ? -1 : 1) + kindTabs.length) % kindTabs.length;
+                setInspTab(kindTabs[next].id);
+                event.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
+              }}
               className={`insp-tab${curTab === t.id ? " active" : ""}`}
               onClick={() => setInspTab(t.id)}
             >
@@ -584,31 +594,11 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
         </div>
       )}
 
-      {inTab("video") && showVideoOnly && (
-      <fieldset style={{ borderColor: "var(--border)" }}>
-        <legend>智能分割</legend>
-        <button
-          className="btn"
-          onClick={async () => {
-            try {
-              const n = await api.autoSplitScenes(clip.id);
-              setSplitStatus(`已按场景切分 ${n} 处`);
-              await onRefresh();
-            } catch (e) {
-              setSplitStatus(`分割失败: ${e}`);
-            }
-          }}
-        >
-          按场景自动切分
-        </button>
-        {splitStatus && <div style={{ color: "var(--text-dim)", marginTop: 3 }}>{splitStatus}</div>}
-      </fieldset>
-      )}
-
+      {studio && inTab("video") && showVisual && <VisualAdjustments key={clip.id} doc={doc} clip={clip} fx={clip.fx ?? emptyFx()} thumb={thumbs?.[clip.asset.asset_id]}/>}
       {inTab("video") && showSpeedTrim && (
       <fieldset style={{ borderColor: "var(--border)" }}>
         <legend>截取范围(素材内,秒)</legend>
-        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+        <div className="trim-fields">
           <label>
             入点
             <NumInput
@@ -637,6 +627,27 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
         <div style={{ color: "var(--text-dim)", marginTop: 4 }}>
           时长 {(((clip.asset.source_out ?? 0) - (clip.asset.source_in ?? 0)) / (clip.speed || 1)).toFixed(2)}s · 快捷键 I/O 用播放头设置
         </div>
+      </fieldset>
+      )}
+
+      {inTab("video") && showVideoOnly && (
+      <fieldset style={{ borderColor: "var(--border)" }}>
+        <legend>智能分割</legend>
+        <button
+          className="btn"
+          onClick={async () => {
+            try {
+              const n = await api.autoSplitScenes(clip.id);
+              setSplitStatus(`已按场景切分 ${n} 处`);
+              await onRefresh();
+            } catch (e) {
+              setSplitStatus(`分割失败: ${e}`);
+            }
+          }}
+        >
+          按场景自动切分
+        </button>
+        {splitStatus && <div style={{ color: "var(--text-dim)", marginTop: 3 }}>{splitStatus}</div>}
       </fieldset>
       )}
 
@@ -1198,7 +1209,7 @@ function InspectorInner({ doc, clip, selectedCount = 0, selectedClipIds = [], cu
             className="btn"
             onClick={async () => {
               // 位移帧:x/y 同一时刻成对添加(保持位置连续)
-              const t = playheadRef.current - clip!.start;
+              const t = Math.max(0, Math.min(clip!.duration, playheadRef.current - clip!.start));
               const xk = clip!.fx?.x_offset?.keyframes ?? [];
               const yk = clip!.fx?.y_offset?.keyframes ?? [];
               const cur = xk.length >= 2 || yk.length >= 2 ? 0 : 0.72;

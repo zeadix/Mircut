@@ -1,7 +1,7 @@
 name: Release
 
-# 打 tag(v*)触发:三平台构建(Linux/Windows/macOS)→ 上传 R2 →
-# 生成并签名 latest.json 更新清单 → 发布 GitHub Release。
+# 稳定版本标签触发三平台构建、GitHub 归档、R2 发布和官网验收。
+# 验证通过后只清理可从 GitHub 恢复的旧版安装包与签名。
 # 官网下载页与客户端 check_update 均读取 R2 上的 latest.json。
 #
 # changelog 来源(与 opennex 同一套规则):
@@ -13,6 +13,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      sync_tag:
+        description: 仅同步已签名的 GitHub Release 到 R2，填写 vX.Y.Z 或留空进行构建
+        type: string
+        required: false
 
 permissions:
   contents: write
@@ -22,9 +27,12 @@ env:
   R2_PUBLIC_URL: https://mircut.download.zeadix.com
   SITE_DOWNLOAD_URL: https://mircut.zeadix.com/zh/download
 
+concurrency: mircut-production-release
+
 jobs:
   # ---------------- Linux(deb / AppImage) ----------------
   build-linux:
+    if: ${{ !inputs.sync_tag }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +40,7 @@ jobs:
       - name: 安装系统依赖(Tauri Linux)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libudev-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libudev-dev patchelf ffmpeg
 
       - uses: pnpm/action-setup@v4
         with:
@@ -50,6 +58,7 @@ jobs:
 
       - name: 质量门禁(与 CI 一致)
         run: |
+          python3 -m unittest discover -s scripts -p test_r2_release.py
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
@@ -62,15 +71,14 @@ jobs:
 
       - name: 构建发布包(AppImage/deb)
         working-directory: app
-        run: pnpm tauri build
+        run: pnpm tauri build --bundles deb,appimage
 
-      - name: 收集产物与校验值
+      - name: 收集安装包
         run: |
           mkdir -p dist
-          find app/src-tauri/target/release/bundle -name "*.AppImage" -exec cp {} "dist/mircut-${GITHUB_REF_NAME}-linux-x86_64.AppImage" \;
-          find app/src-tauri/target/release/bundle -name "*.deb" -exec cp {} "dist/mircut-${GITHUB_REF_NAME}-linux-amd64.deb" \;
+          find target/release/bundle -name "*.AppImage" -exec cp {} "dist/mircut-${GITHUB_REF_NAME}-linux-x86_64.AppImage" \;
+          find target/release/bundle -name "*.deb" -exec cp {} "dist/mircut-${GITHUB_REF_NAME}-linux-amd64.deb" \;
           cd dist
-          for f in *.AppImage *.deb; do sha256sum "$f" > "$f.sha256"; done
           ls -la
 
       - name: 上传构建产物
@@ -81,6 +89,7 @@ jobs:
 
   # ---------------- Windows(msi / nsis) ----------------
   build-windows:
+    if: ${{ !inputs.sync_tag }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -110,14 +119,13 @@ jobs:
         working-directory: app
         run: pnpm tauri build
 
-      - name: 收集产物与校验值
+      - name: 收集安装包
         shell: bash
         run: |
           mkdir -p dist
-          find app/src-tauri/target/release/bundle/msi -name "*.msi" -exec cp {} "dist/mircut-${GITHUB_REF_NAME}-windows-x64.msi" \;
-          find app/src-tauri/target/release/bundle/nsis -name "*-setup.exe" -exec cp {} "dist/mircut-${GITHUB_REF_NAME}-windows-x64-setup.exe" \;
+          find target/release/bundle/msi -name "*.msi" -exec cp {} "dist/mircut-${GITHUB_REF_NAME}-windows-x64.msi" \;
+          find target/release/bundle/nsis -name "*-setup.exe" -exec cp {} "dist/mircut-${GITHUB_REF_NAME}-windows-x64-setup.exe" \;
           cd dist
-          for f in *.msi *.exe; do [ -f "$f" ] && sha256sum "$f" > "$f.sha256"; done
           ls -la
 
       - name: 上传构建产物
@@ -128,6 +136,7 @@ jobs:
 
   # ---------------- macOS(Apple Silicon:dmg / app.zip) ----------------
   build-macos:
+    if: ${{ !inputs.sync_tag }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -156,14 +165,16 @@ jobs:
         working-directory: app
         run: pnpm tauri build
 
-      - name: 收集产物与校验值
+      - name: 收集安装包
         run: |
           mkdir -p dist
-          find app/src-tauri/target/release/bundle/dmg -name "*.dmg" -exec cp {} "dist/mircut-${GITHUB_REF_NAME}-macos-aarch64.dmg" \;
-          APP=$(find app/src-tauri/target/release/bundle/macos -maxdepth 1 -name "*.app" | head -1)
-          (cd app/src-tauri/target/release/bundle/macos && zip -qry "$GITHUB_WORKSPACE/dist/mircut-${GITHUB_REF_NAME}-macos-aarch64.app.zip" "$(basename "$APP")")
+          find target/release/bundle/dmg -name "*.dmg" -exec cp {} "dist/mircut-${GITHUB_REF_NAME}-macos-aarch64.dmg" \;
+          test "$(uname -m)" = arm64
+          APP=$(find target/release/bundle/macos -maxdepth 1 -name "*.app" | head -1)
+          test -d "$APP"
+          COPYFILE_DISABLE=1 tar -czf "dist/mircut-${GITHUB_REF_NAME}-macos-aarch64.app.tar.gz" -C target/release/bundle/macos "$(basename "$APP")"
+          (cd target/release/bundle/macos && zip -qry "$GITHUB_WORKSPACE/dist/mircut-${GITHUB_REF_NAME}-macos-aarch64.app.zip" "$(basename "$APP")")
           cd dist
-          for f in *.dmg *.zip; do [ -f "$f" ] && shasum -a 256 "$f" > "$f.sha256"; done
           ls -la
 
       - name: 上传构建产物
@@ -176,9 +187,16 @@ jobs:
   publish:
     if: startsWith(github.ref, 'refs/tags/')
     needs: [build-linux, build-windows, build-macos]
+    outputs:
+      cloudflare: ${{ steps.cloudflare.outputs.enabled }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: 下载三平台产物
         uses: actions/download-artifact@v4
@@ -189,25 +207,21 @@ jobs:
       - name: 列出产物
         run: find artifacts/ -type f | sort
 
-      - name: 安装 Wrangler
-        run: npm install -g wrangler
-
-      - name: 上传安装包到 R2
+      - name: 检查发布配置
+        id: cloudflare
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          VERSION: ${{ github.ref_name }}
+          TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          cd artifacts
-          for dir in linux-build windows-build macos-build; do
-            for file in "$dir"/*; do
-              [ -f "$file" ] || continue
-              case "$file" in *.sha256) continue ;; esac
-              filename=$(basename "$file")
-              echo "上传 $filename 到 R2 ..."
-              wrangler r2 object put "${{ env.R2_BUCKET }}/${VERSION}/${filename}" --file="$file" --remote
-            done
-          done
+          if [ -z "$TOKEN" ] || [ -z "$ACCOUNT" ]; then
+            echo "::warning::未配置 Cloudflare 凭据，将发布 GitHub 安装包并保留签名清单供后续同步"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 安装发布工具
+        run: npm install -g wrangler@4.176.0 @tauri-apps/cli@2.11.4
 
       - name: 生成 changelog(tag 注释优先,否则取 feat/fix 提交)
         id: changelog
@@ -283,85 +297,17 @@ jobs:
           print(json.dumps(out_en, ensure_ascii=False))
           PYCHANGES
 
-      - name: 生成 latest.json(合并历史)
+      - name: 签名各平台更新包并生成清单
         env:
-          VERSION: ${{ github.ref_name }}
           CHANGES_JSON: ${{ steps.changelog.outputs.changes_json }}
           CHANGES_EN_JSON: ${{ steps.changelog.outputs.changes_en_json }}
-          PYTHONUTF8: "1"
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          # sha256 文件由各平台 runner 产出,Windows 写 CRLF,统一剥离
-          clean() { tr -d '\r\n \t' < "artifacts/$1" 2>/dev/null || true; }
-          LIN_APP_SHA=$(clean linux-build/mircut-${VERSION}-linux-x86_64.AppImage.sha256)
-          LIN_DEB_SHA=$(clean linux-build/mircut-${VERSION}-linux-amd64.deb.sha256)
-          WIN_MSI_SHA=$(clean windows-build/mircut-${VERSION}-windows-x64.msi.sha256)
-          WIN_EXE_SHA=$(clean windows-build/mircut-${VERSION}-windows-x64-setup.exe.sha256)
-          MAC_DMG_SHA=$(clean macos-build/mircut-${VERSION}-macos-aarch64.dmg.sha256)
-          MAC_ZIP_SHA=$(clean macos-build/mircut-${VERSION}-macos-aarch64.app.zip.sha256)
-          export LIN_APP_SHA LIN_DEB_SHA WIN_MSI_SHA WIN_EXE_SHA MAC_DMG_SHA MAC_ZIP_SHA
-
-          python3 << 'PYEOF'
-          import json, os, subprocess
-          V = os.environ["VERSION"]
-          N = V.lstrip("v")
-          URL = os.environ["R2_PUBLIC_URL"]
-          base = f"{URL}/{V}/mircut-{V}"
-          sha = lambda name: os.environ.get(name, "")
-          current = {
-              "version": N,
-              "date": __import__("datetime").date.today().isoformat(),
-              "download_url": os.environ["SITE_DOWNLOAD_URL"],
-              "changes": json.loads(os.environ.get("CHANGES_JSON", "[]") or "[]"),
-              "changes_en": json.loads(os.environ.get("CHANGES_EN_JSON", "[]") or "[]"),
-              "files": {
-                  "linux": {
-                      "portable": f"{base}-linux-x86_64.AppImage",
-                      "sha256_portable": sha("LIN_APP_SHA"),
-                      "installer": f"{base}-linux-amd64.deb",
-                      "sha256": sha("LIN_DEB_SHA"),
-                  },
-                  "windows": {
-                      "installer": f"{base}-windows-x64.msi",
-                      "sha256": sha("WIN_MSI_SHA"),
-                      "portable": f"{base}-windows-x64-setup.exe",
-                      "sha256_portable": sha("WIN_EXE_SHA"),
-                  },
-                  "macos": {
-                      "installer": f"{base}-macos-aarch64.dmg",
-                      "sha256": sha("MAC_DMG_SHA"),
-                      "portable": f"{base}-macos-aarch64.app.zip",
-                      "sha256_portable": sha("MAC_ZIP_SHA"),
-                  },
-              },
-          }
-          # 合并 R2 上已有的 latest.json 历史(同版本覆盖)
-          old_hist = []
-          try:
-              r = subprocess.run(["wrangler", "r2", "object", "get",
-                                  f"{os.environ['R2_BUCKET']}/latest.json",
-                                  "--file", "/tmp/old_latest.json", "--remote"],
-                                 capture_output=True, text=True)
-              if r.returncode == 0:
-                  old = json.load(open("/tmp/old_latest.json", strict=False))
-                  h = old.get("history", []) if isinstance(old, dict) else []
-                  old_hist = h if isinstance(h, list) else []
-          except FileNotFoundError:
-              pass  # wrangler 不存在(本地 dry-run):跳过历史合并
-          entry = {k: current[k] for k in ("version", "date", "changes", "changes_en")}
-          latest = {
-              "version": current["version"],
-              "date": current["date"],
-              "download_url": current["download_url"],
-              "changes": current["changes"],
-              "changes_en": current["changes_en"],
-              "files": current["files"],
-              "history": [entry] + [h for h in old_hist if h.get("version") != current["version"]],
-          }
-          with open("latest.json", "w", encoding="utf-8") as f:
-              json.dump(latest, f, ensure_ascii=False, indent=2)
-          print(json.dumps(latest["files"], ensure_ascii=False))
-          print("history 条目:", len(latest["history"]))
-          PYEOF
+          if [ "${{ steps.cloudflare.outputs.enabled }}" = true ]; then
+            python3 scripts/r2_release.py previous
+          fi
+          python3 scripts/prepare_update.py
 
       - name: 签名 latest.json(Ed25519,签名做往返自校验)
         env:
@@ -371,22 +317,27 @@ jobs:
             echo "::error::缺少 VEDITOR_UPDATE_SIGNING_KEY secret,客户端将拒绝未签名清单。"
             exit 1
           fi
+          umask 077
+          trap 'rm -f /tmp/signing-key.pem /tmp/pub.pem /tmp/latest.sig.raw' EXIT
           printf '%s' "$VEDITOR_UPDATE_SIGNING_KEY" > /tmp/signing-key.pem
+          openssl pkey -in /tmp/signing-key.pem -pubout -out /tmp/pub.pem
+          if [ -f previous.json ]; then
+            openssl pkeyutl -verify -pubin -inkey /tmp/pub.pem -rawin -in previous.json -sigfile previous.sig
+          fi
           openssl pkeyutl -sign -inkey /tmp/signing-key.pem -rawin \
             -in latest.json | base64 -w0 > latest.json.sig
-          openssl pkey -in /tmp/signing-key.pem -pubout -out /tmp/pub.pem
           base64 -d latest.json.sig > /tmp/latest.sig.raw
           openssl pkeyutl -verify -pubin -inkey /tmp/pub.pem -rawin \
             -in latest.json -sigfile /tmp/latest.sig.raw
-          rm -f /tmp/signing-key.pem /tmp/pub.pem /tmp/latest.sig.raw
-
-      - name: 上传 latest.json 与签名到 R2
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          wrangler r2 object put "${{ env.R2_BUCKET }}/latest.json" --file=latest.json --remote
-          wrangler r2 object put "${{ env.R2_BUCKET }}/latest.json.sig" --file=latest.json.sig --remote
+          python3 - <<'PY'
+          import re, subprocess
+          from pathlib import Path
+          src = Path('app/src-tauri/src/main.rs').read_text()
+          pin = src.split('const MANIFEST_SIGNING_PUBKEY:', 1)[1].split('];', 1)[0]
+          key = subprocess.check_output(['openssl','pkey','-pubin','-in','/tmp/pub.pem','-outform','DER'])
+          if key[-32:] != bytes(int(x,16) for x in re.findall(r'0x[0-9a-f]{2}', pin)):
+              raise SystemExit('Signing key does not match the desktop public key')
+          PY
 
       - name: 生成 Release 说明
         env:
@@ -407,7 +358,7 @@ jobs:
               changes_en = []
           feats = [c for c in changes if c.startswith("新增:")]
           fixes = [c for c in changes if c.startswith("修复:")]
-          lines = [f"# VEditor {os.environ.get('GITHUB_REF_NAME', '')}", ""]
+          lines = [f"# MirCut {os.environ.get('GITHUB_REF_NAME', '')}", ""]
           if feats:
               lines.append("## 新增")
               lines += [f"- {c[3:].strip()}" for c in feats]
@@ -430,9 +381,88 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           body_path: deploy/release_body.md
+          fail_on_unmatched_files: true
           files: |
+            latest.json
+            latest.json.sig
             artifacts/linux-build/*
             artifacts/windows-build/*
             artifacts/macos-build/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+
+  sync-r2:
+    needs: publish
+    if: ${{ !cancelled() && ((needs.publish.result == 'success' && needs.publish.outputs.cloudflare == 'true') || (inputs.sync_tag && github.ref == 'refs/heads/main')) }}
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ inputs.sync_tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install -g wrangler@4.176.0
+      - name: 下载并验证已签名的 GitHub 发布包
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          python3 scripts/r2_release.py previous
+          python3 scripts/r2_release.py stage --tag "$VERSION"
+
+      - name: 上传安装包到 R2
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          for file in staged/*; do
+            filename=$(basename "$file")
+            wrangler r2 object put "$R2_BUCKET/$VERSION/$filename" --file="$file" --remote
+          done
+
+      - name: 比对 GitHub 归档、公开安装包和签名清单
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/r2_release.py verify --tag "$VERSION"
+
+      - name: 上传 latest.json 与签名到 R2
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eo pipefail
+          restore_feed() {
+            if [ -f previous.json ]; then
+              echo "::warning::清单切换失败，恢复已验证的旧清单与签名"
+              wrangler r2 object put "$R2_BUCKET/latest.json.sig" --file=previous.json.sig --remote --cache-control=no-cache
+              wrangler r2 object put "$R2_BUCKET/latest.json" --file=previous.json --remote --cache-control=no-cache --content-type=application/json
+            fi
+          }
+          trap restore_feed ERR
+          wrangler r2 object put "${{ env.R2_BUCKET }}/latest.json.sig" --file=latest.json.sig --remote --cache-control=no-cache
+          wrangler r2 object put "$R2_BUCKET/latest.json" --file=latest.json --remote --cache-control=no-cache --content-type=application/json
+          for file in latest.json.sig latest.json; do
+            for attempt in {1..6}; do
+              if curl -fsS "$R2_PUBLIC_URL/$file" -o "$RUNNER_TEMP/$file" && cmp -s "$file" "$RUNNER_TEMP/$file"; then break; fi
+              sleep 5
+            done
+            cmp "$file" "$RUNNER_TEMP/$file"
+          done
+
+      - name: 通知官网重新构建
+        env:
+          HOOK: ${{ secrets.CF_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -n "$HOOK" ]; then
+            curl -fsS -X POST "$HOOK" -o /dev/null
+          fi
+
+      - name: 验证中英文下载页和更新源后清理旧包
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 scripts/r2_release.py prune --tag "$VERSION" --wait-site --apply

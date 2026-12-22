@@ -62,7 +62,7 @@ impl WhisperCli {
 }
 
 fn which_bin(name: &str) -> bool {
-    Command::new("which")
+    Command::new(if cfg!(windows) { "where" } else { "which" })
         .arg(name)
         .output()
         .map(|o| o.status.success())
@@ -320,9 +320,11 @@ pub fn list_piper_voices() -> Vec<String> {
     let mut out = Vec::new();
     let dirs = [
         std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
             .map(|h| PathBuf::from(h).join(".veditor/voices"))
             .unwrap_or_else(|_| std::env::temp_dir().join("veditor-voices")),
         std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
             .map(|h| PathBuf::from(h).join(".veditor/models"))
             .unwrap_or_else(|_| std::env::temp_dir().join("veditor-models")),
     ];
@@ -377,6 +379,7 @@ impl RvmMatting {
         }
         let engine = engine?;
         let model = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
             .map(|h| PathBuf::from(h).join(".veditor/models/rvm_mobilenetv3.onnx"))
             .unwrap_or_else(|_| std::env::temp_dir().join("rvm_mobilenetv3.onnx"));
         if !model.exists() {
@@ -458,7 +461,7 @@ impl Tts {
                 if let Some(v) = &self.voice {
                     cmd.args(["-m"]).arg(v);
                 }
-                cmd.args(["--output_file"]).arg(&wav);
+                cmd.arg("-f").arg(&wav);
                 cmd.stdin(std::process::Stdio::piped());
                 let _ = &raw;
             }

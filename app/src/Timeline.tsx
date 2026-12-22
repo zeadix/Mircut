@@ -1,20 +1,24 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import {invoke} from "@tauri-apps/api/core";
+import {frameUrl} from "./frameUrl";
+import { Popover } from "antd";
+import { insertion, mainTrack } from "./story";
 import type { Clip, Document, Track } from "./types";
 import { snapToEdges, cascadePushBlocks, buildFileBlocks } from "./snap";
 import { isDropYValid, resolveDropTarget, insertToMoveIdx } from "./drop";
 import { sourceSecsAt, valueAt } from "./anim";
 import { registerThemeInvalidate } from "./theme";
 import { useAppSettings } from "./settings";
-import { Lock, LockOpen, Eye, EyeSlash, Image as ImageIcon, SpeakerHigh, SpeakerLow, SpeakerSlash, TextAa, Video, VideoCameraSlash, X, Magnet, ArrowLineLeft, CursorClick, ArrowsHorizontal, Monitor, Scissors, Copy, Trash, ArrowUUpLeft, ArrowUUpRight } from "@phosphor-icons/react";
+import { Lock, LockOpen, Eye, EyeSlash, Image as ImageIcon, SpeakerHigh, SpeakerLow, SpeakerSlash, TextAa, Video, VideoCameraSlash, X, Magnet, ArrowLineLeft, CaretDown, Scissors, Copy, Trash } from "@phosphor-icons/react";
 
 interface Props {
   doc: Document;
   playheadTicks: number;
   /// 播放中(启用播放头 rAF 泵:直驱 DOM/自动跟随,不经 5Hz 状态)。
   playing?: boolean;
-  /// 工具条撤销/重做(与片段菜单同源回调;缺省不显示)。
-  onUndoRedo?: { undo: () => void; redo: () => void };
   /// 工具条编辑操作(分割/删除;随选中态启用)。
+  studioTools?: React.ReactNode;
+  projectEpoch?: number;
   onEditOps?: { split: () => void; remove: () => void };
   /// App 权威实时播放头(泵的数据源;缺省回退 playheadTicks)。
   livePlayheadRef?: { current: number };
@@ -88,6 +92,7 @@ const THEME_VAR_PAIRS: [string, string, string][] = [
   ["border", "--border", "#26282f"],
   ["surface", "--surface", "#22242b"],
   ["accent", "--accent", "#ffd75e"],
+  ["accent-ink", "--accent-ink", "#151515"],
   ["clipV1", "--clip-v1", "#2e5666"],
   ["clipV2", "--clip-v2", "#1b2d3d"],
   ["clipI1", "--clip-i1", "#2b6b6b"],
@@ -100,8 +105,6 @@ const THEME_VAR_PAIRS: [string, string, string][] = [
   ["clipSub", "--clip-sub", "rgba(255,255,255,0.75)"],
   ["clipWave", "--clip-wave", "rgba(74,222,128,0.78)"],
   ["clipEnv", "--clip-env", "rgba(253,186,116,0.85)"],
-  ["clipSep", "--clip-sep", "rgba(5,10,16,0.55)"],
-  ["clipSpr", "--clip-spr", "rgba(255,255,255,0.16)"],
   ["clipRadius", "--clip-radius", "7"],
   ["ok", "--ok", "#7ed957"],
   ["primary", "--primary", "#4ec9ff"],
@@ -311,12 +314,12 @@ function drawFxChips(
   const g = fx0.grade;
   const chips: string[] = [];
   if (g && (Math.abs(g.brightness ?? 0) > 0.001 || Math.abs((g.contrast ?? 1) - 1) > 0.001 || Math.abs((g.saturation ?? 1) - 1) > 0.001 || Math.abs(g.temperature ?? 0) > 0.001)) chips.push("调色");
-  if (fx0.lut) chips.push("LUT");
+  if (fx0.lut?.path && fx0.lut.strength > 0) chips.push("LUT");
   const spd = clip.speed ?? 1;
   if (spd !== 1 && spd !== 0) chips.push("变速");
   if (fx0.enter) chips.push("入场");
   if (fx0.exit) chips.push("出场");
-  if (fx0.chroma_key) chips.push("抠像");
+  if ((fx0.chroma_key?.similarity ?? 0) > 0.01) chips.push("抠像");
   if (fx0.alpha_matting) chips.push("AI 抠像");
   if (!chips.length || cw < 64 || !preview) return;
   ctx.font = "10px sans-serif";
@@ -342,8 +345,7 @@ function TimelineInner({
   playheadTicks,
   playing,
   livePlayheadRef,
-  onUndoRedo,
-  onEditOps,
+  onEditOps, studioTools, projectEpoch,
   onSeek,
   onClipClick,
   onSelectMany,
@@ -383,6 +385,9 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragSession | null>(null);
   const [trackH, setTrackH] = useState(56);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const optionsButton = useRef<HTMLButtonElement>(null);
+  const mainId = useMemo(() => mainTrack(doc)?.id, [doc]);
   /// 标题行固定高度;内容行随轨高滑条缩放(默认 56 → 内容 60)
   const timeRowH = TIME_ROW_H;
   const videoRowH = Math.round((trackH * VIDEO_ROW_H) / 56);
@@ -431,7 +436,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
     wrap.scrollLeft = target;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playheadTicks, pxPerTick, autoFollow]);
-  const [ghost, setGhost] = useState<{ clipId: string; start: number; duration: number; trackIdx: number; laneOff: number; h: number } | null>(null);
+  const [ghost, setGhost] = useState<{ clipId: string; start: number; duration: number; trackIdx: number; laneOff: number; h: number; insert?:ReturnType<typeof insertion> } | null>(null);
   const [trimHint, setTrimHint] = useState<{ clipId: string; edge: "left" | "right"; newStart: number; newDuration: number; srcIn: number; srcOut: number; x: number; y: number } | null>(null);
   const [hoverEdge, setHoverEdge] = useState<"left" | "right" | null>(null);
   const [hoverPlayhead, setHoverPlayhead] = useState(false);
@@ -446,7 +451,8 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
   const [reorderInsert, setReorderInsert] = useState<number | null>(null);
   const [reorderHint, setReorderHint] = useState<number | null>(null);
   /// 轨道头列宽(垂直分界线拖拽调整)。
-  const [headW, setHeadW] = useState(210);
+  const defaultHeadWidth = studioTools ? 180 : 210;
+  const [headW, setHeadW] = useState(defaultHeadWidth);
   const headWDrag = useRef<{ startX: number; startW: number } | null>(null);
   const moveTargetRef = useRef<{ trackId: string; row: number; lane: "Video" | "Audio" | null } | null>(null);
   /// 拖放落点缓存:dragover 坐标可靠(提示正常),drop 事件 clientY 在 WebKitGTK
@@ -475,12 +481,12 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
   const moveGroupRef = useRef<{ ids: string[]; origStarts: Record<string, number> } | null>(null);
 
   /// 找 clip 的同轨同素材同起点兄弟块(File 轨双块:视频↔音频;同素材多块按起点配对)。
-  function siblingClip(clip: { track_id: string; lane?: string | null; asset: { asset_id: string }; start: number }): typeof doc.clips[0] | null {
+  function siblingClip(clip: { track_id: string; lane?: string | null; asset: { asset_id: string }; start: number; duration:number }): typeof doc.clips[0] | null {
     const track = docIndex.trackById.get(clip.track_id);
     if (track?.kind !== "File") return null;
     const siblingLane = clip.lane === "Audio" ? "Video" : "Audio";
     return doc.clips.find(
-      (c) => c.track_id === clip.track_id && c.lane === siblingLane && c.asset.asset_id === clip.asset.asset_id && c.start === clip.start
+      (c) => c.track_id === clip.track_id && c.lane === siblingLane && c.asset.asset_id === clip.asset.asset_id && c.start === clip.start && c.duration===clip.duration
     ) ?? null;
   }
 
@@ -493,6 +499,32 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
 
   /// 缩略图加载版本号(Image onload 后递增,触发静态层重绘)
   const [thumbVersion, setThumbVersion] = useState(0);
+  const clipCovers=useRef(new Map<string,string>());
+  const coverKey=(c:Clip)=>docIndex.assetsById.get(c.asset.asset_id)?.path+"@"+c.asset.source_in;
+  useEffect(()=>{
+    if(!clipPreview||playing)return;
+    let active=true;
+    const timer=setTimeout(async()=>{
+      const width=wrapRef.current?.clientWidth??0;
+      for(const c of doc.clips){
+        const key=coverKey(c);
+        if(!active)break;
+        if(c.lane==="Audio"||c.text||c.asset.source_in<=0||c.duration*pxPerTick<=40||clipCovers.current.has(key)||
+           c.start*pxPerTick>scrollX+width||(c.start+c.duration)*pxPerTick<scrollX)continue;
+        const asset=doc.assets.find(a=>a.id===c.asset.asset_id);
+        if(!asset?.has_video)continue;
+        try{
+          const r=await invoke<{jpeg_path:string|null}>("preview_asset_frame",{assetId:asset.id,path:asset.path,secs:c.asset.source_in});
+          if(active&&r.jpeg_path){
+            const cache=clipCovers.current;
+            if(cache.size>=128)cache.delete(cache.keys().next().value!);
+            cache.set(key,frameUrl(r.jpeg_path));setThumbVersion(v=>v+1);
+          }
+        }catch{/* 保留原素材的封面 */}
+      }
+    },160);
+    return ()=>{active=false;clearTimeout(timer)};
+  },[doc,clipPreview,pxPerTick,scrollX,playing]);
   const onThumbLoad = () => setThumbVersion((v) => v + 1);
 
   /// File 轨道折叠状态:轨道 id -> { time?: bool, video: bool, audio: bool }。
@@ -664,7 +696,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
 
     // 2. 绘制时间块（详细模式：入点 + 出点 + 时长;仅视频/音频块）
     if (timeH > 0 && showTimeInfo) {
-      ctx.fillStyle = "rgba(8, 12, 18, 0.4)";
+      ctx.fillStyle = canvasColor("surface");
       ctx.fillRect(x + 1, timeTop + 1, Math.max(cw - 2, 0), timeH - 2);
 
       // 时间文字:始/终 = 素材内截取区间,总时长 = 终 - 始
@@ -676,16 +708,13 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
       const durSecs = Math.max(0, srcOut - srcIn);
 
       ctx.fillStyle = canvasColor("clipSub");
-      ctx.font = "9px ui-monospace, monospace";
-      const inText = `始 ${inStr} → 终 ${outStr}`;
-      const durText = `| ${durSecs.toFixed(1)}s`;
-      if (cw > 110) {
-        ctx.fillText(inText, x + 4, timeTop + timeH - 4);
-        ctx.fillText(durText, x + cw - 40, timeTop + timeH - 4);
-      } else if (cw > 40) {
-        // 窄块:只显示时长
-        ctx.fillText(durText, x + 4, timeTop + timeH - 4);
-      }
+      ctx.font = "11px ui-monospace, monospace";
+      const inText = `${inStr} → ${outStr}`;
+      const durText = `${durSecs.toFixed(1)}s`;
+      const durWidth = ctx.measureText(durText).width;
+      const mid = timeTop + timeH / 2 + 4;
+      if (cw > ctx.measureText(inText).width + durWidth + 24) ctx.fillText(inText, x + 6, mid);
+      if (cw > durWidth + 10) ctx.fillText(durText, x + cw - durWidth - 5, mid);
     }
 
     // 3. 绘制视频块（精简模式：缩略图胶片）
@@ -705,18 +734,20 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
         rrPath(ctx, x + 1, videoTop + 1, Math.max(cw - 2, 2), videoH - 2, Math.max(clipRadiusPx() - 1, 0));
         ctx.fill();
 
-        // 缩略图胶片（3-5 帧;元素块预览关闭时跳过）
+        // 按可见范围绘制封面，放大时间轴后仍保留完整构图。
         if (videoClip && cw > 40 && preview) {
-          const thumbData = thumbs?.[videoClip.asset.asset_id];
+          const thumbData=clipCovers.current.get(coverKey(videoClip))??thumbs?.[videoClip.asset.asset_id];
           const img = thumbData ? getThumbImg(thumbData, onThumbLoad) : null;
 
-          const numThumbs = Math.min(5, Math.max(1, Math.floor(cw / 40)));
+          const numThumbs = Math.max(1, Math.round(cw / Math.max(40, videoH * 1.6)));
           // 缩略图区域按圆角裁剪(方角会溢出元素块圆角)
           ctx.save();
           rrPath(ctx, x + 1, videoTop + 1, Math.max(cw - 2, 2), videoH - 2, Math.max(clipRadiusPx() - 1, 0));
           ctx.clip();
           const thumbW = (cw - 8) / numThumbs;
-          for (let i = 0; i < numThumbs; i++) {
+          const first = Math.max(0, Math.floor((vx0 - x - 4) / thumbW));
+          const last = Math.min(numThumbs, Math.ceil((vx1 - x - 4) / thumbW));
+          for (let i = first; i < last; i++) {
             const tx = x + 4 + i * thumbW;
             const ty = videoTop + 2;
             const th = videoH - 4;
@@ -742,33 +773,21 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
               ctx.fillRect(tx, ty, thumbW - 2, th);
             }
           }
-          // 胶片质感:帧分隔线 + 顶部齿孔(设计稿元素块样式)
-          ctx.strokeStyle = canvasColor("clipSep");
-          ctx.lineWidth = 1;
-          for (let i = 1; i < numThumbs; i++) {
-            const sx = Math.round(x + 4 + i * thumbW) + 0.5;
-            ctx.beginPath();
-            ctx.moveTo(sx, videoTop + 2);
-            ctx.lineTo(sx, videoTop + videoH - 2);
-            ctx.stroke();
-          }
-          ctx.fillStyle = canvasColor("clipSpr");
-          for (let sx = x + 6; sx < x + cw - 8; sx += 9) {
-            ctx.fillRect(sx, videoTop + 2, 3, 3);
-          }
           ctx.restore();
         }
-        // 片名 + 时长(素材名;预览关也保留文字信息)
-        const aMeta = doc.assets.find((it) => it.id === videoClip?.asset.asset_id);
+        const aMeta = docIndex.assetsById.get(videoClip?.asset.asset_id ?? "");
         const nm = aMeta?.name || aMeta?.path?.split(/[\\/]/).pop() || "";
-        ctx.fillStyle = canvasColor("clipTxt");
-        ctx.font = "bold 9px sans-serif";
-        if (nm && cw > 34) ctx.fillText(nm, x + 5, videoTop + 11);
-        ctx.fillStyle = canvasColor("clipSub");
-        ctx.font = "8px ui-monospace, monospace";
-        if (cw > 26) {
-          const durS = Math.max(0, (videoClip?.asset.source_out ?? 0) - (videoClip?.asset.source_in ?? 0));
-          ctx.fillText(`${durS.toFixed(1)}s`, x + 5, videoTop + videoH - 4);
+        if (nm && cw > 65 && videoH > 24) {
+          ctx.save();
+          ctx.font = "500 11px sans-serif";
+          const width = Math.min(ctx.measureText(nm).width + 12, cw - 12);
+          ctx.fillStyle = "rgba(18,19,26,.75)";
+          rrPath(ctx, x + 6, videoTop + 5, width, 18, 4);
+          ctx.fill();
+          ctx.clip();
+          ctx.fillStyle = "#fff";
+          ctx.fillText(nm, x + 11, videoTop + 18);
+          ctx.restore();
         }
       }
       // 特效徽标(块内右下;仅代表块画一次,避免与音频层重复)
@@ -788,14 +807,9 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
         ctx.fillRect(x + 1, waveTop + 1, Math.max(cw - 2, 0), waveH - 2);
       } else {
         if (waveH > 2) {
-          // 波带压在缩略图上:先铺暗底,保证波形对比度
-          if (hasVideoPart) {
-            ctx.fillStyle = "rgba(22, 30, 40, 0.55)";
-            ctx.fillRect(x + 1, waveTop + 1, Math.max(cw - 2, 0), waveH - 2);
-          }
           const grad = ctx.createLinearGradient(0, waveTop, 0, waveTop + waveH);
-          grad.addColorStop(0, "rgba(52, 199, 89, 0.1)");
-          grad.addColorStop(1, "rgba(52, 199, 89, 0.2)");
+          grad.addColorStop(0, canvasColor("clipA1"));
+          grad.addColorStop(1, canvasColor("clipA2"));
           ctx.fillStyle = grad;
           ctx.fillRect(x + 1, waveTop + 1, Math.max(cw - 2, 0), waveH - 2);
         }
@@ -842,6 +856,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
               ? realWf
               : placeholderWaveform(audioClip.asset.asset_id, audioClip.duration / tps);
           if (wf && cw > 8 && preview) {
+            ctx.lineWidth = 1.8;
             ctx.strokeStyle = canvasColor("clipWave");
             ctx.beginPath();
             const x0 = Math.max(x, vx0);
@@ -863,12 +878,11 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
 
           // ===== 音量包络曲线(常显;仅曲线编辑模式下可交互修改) =====
           if (videoH > 0 && cw > 2) {
-            ctx.lineWidth = 1.5;
+            ctx.lineWidth = 2;
             const envLaneTop = videoTop + 2;
             const envLaneH = videoH - 4;
             const kfs = audioClip.fx?.volume?.keyframes ?? [];
             const vAt = (tl: number) => valueAt(kfs, tl) ?? audioClip.volume;
-            // 深红强对比:纯音频块浅绿底,白/蓝线均不可见(蓝与波形混淆)
             ctx.strokeStyle = canvasColor("clipEnv");
             ctx.beginPath();
             const ex0 = Math.max(x, vx0);
@@ -904,7 +918,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
           if (cw > 60) {
             ctx.fillStyle = canvasColor("clipSub");
             ctx.font = "9px sans-serif";
-            ctx.fillText(`Vol: ${Math.round(audioClip.volume * 100)}%`, x + cw - 45, waveTop + 12);
+            ctx.fillText(`${Math.round(audioClip.volume * 100)}%`, x + cw - 35, waveTop + 12);
           }
         } else {
           // 无配对音频 clip:明确提示(而非静默空白)
@@ -936,16 +950,9 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
       }
     }
 
-    // 块左下角:元素 ID(类型前缀+数字;与属性面板标题一致)
-    if (cw > 26) {
-      ctx.fillStyle = canvasColor("clipSub");
-      ctx.font = "9px sans-serif";
-      ctx.fillText(clip.id, x + 4, videoTop + videoH - 3);
-    }
-
-    // 5. 选中时绘制调整手柄(黄色,修剪/移动触发区提示)
+    // 选中时绘制调整手柄，使用当前主题的强调色。
     if (selected) {
-      ctx.fillStyle = "#ffd75e";
+      ctx.fillStyle = canvasColor("accent");
       // 左手柄
       ctx.fillRect(x - 1, videoTop + videoH / 2 - 6, 6, 12);
       // 右手柄
@@ -993,24 +1000,50 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
     return () => cancelAnimationFrame(raf);
   }, [playing, livePlayheadRef, pxPerTick, contentEndTick]);
 
+  const [viewSize, setViewSize] = useState({ width: 0, height: 0 });
   const contentW = useMemo(
     () => {
       // 拖拽虚影范围也计入,避免向右拖出内容末尾时虚影被 canvas 裁掉
       const ghostEndTick = ghost ? ghost.start + ghost.duration : 0;
       const endTick = Math.max(contentEndTick, ghostEndTick);
-      return Math.max((endTick + doc.timebase.num * 10) * pxPerTick, 400);
+      return Math.max((endTick + tps * 10) * pxPerTick, viewSize.width);
     },
-    [contentEndTick, doc.timebase.num, pxPerTick, ghost]
+    [contentEndTick, tps, pxPerTick, ghost, viewSize.width]
   );
 
-  const viewWRef = useRef(800);
+  const splitTarget = selectedClipIds.length === 1 ? docIndex.clipsById.get(selectedClipIds[0]) : undefined;
+  const selectionLocked = selectedClipIds.some((id) => {
+    const clip = docIndex.clipsById.get(id);
+    return clip && docIndex.trackById.get(clip.track_id)?.locked;
+  });
+  const splitHint = !splitTarget ? "请先选中一个片段"
+    : selectionLocked ? "请先解锁轨道"
+    : playheadTicks <= splitTarget.start || playheadTicks >= splitTarget.start + splitTarget.duration
+      ? "请把播放头移到选中片段内部" : "";
+  const fitTimeline = () => {
+    const wrap = wrapRef.current;
+    if (!wrap || !contentEndTick) return;
+    wrap.scrollLeft = 0;
+    setScrollX(0);
+    setPxPerTick(Math.min(100, Math.max(0.001, (wrap.clientWidth - 20) / contentEndTick)));
+  };
+  const lastProject = useRef(projectEpoch);
+  const wasEmpty=useRef(contentEndTick===0);
+  useEffect(()=>{
+    const firstImport=wasEmpty.current&&contentEndTick>0;
+    wasEmpty.current=contentEndTick===0;
+    const opened = lastProject.current !== projectEpoch;
+    lastProject.current = projectEpoch;
+    if (!(firstImport || opened) || !wrapRef.current?.clientWidth) return;
+    fitTimeline();
+  },[contentEndTick, projectEpoch]);
 
   // 容器尺寸变化(停靠面板拖拽缩放)触发重绘
-  const [viewSize, setViewSize] = useState(0);
+
   useEffect(() => {
     const el = wrapRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => setViewSize(el.clientWidth * 31 + el.clientHeight));
+    const ro = new ResizeObserver(() => setViewSize({ width: el.clientWidth, height: el.clientHeight }));
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -1028,7 +1061,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
     if (!canvas || !wrap) return;
     const dpr = window.devicePixelRatio || 1;
     const viewW = wrap.clientWidth;
-    viewWRef.current = viewW;
+
     // 真实滚动位置(缩放后 scrollLeft 会被浏览器 clamp,state 可能失同步,
     // 此处读真实值避免视口裁剪把所有块跳过)
     const sx = wrap.scrollLeft;
@@ -1070,9 +1103,9 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
       if (track.kind === "File") {
         // File 轨:时间行(灰) + 单一内容行(中性色)
         if (rowInFile === 0) {
-          ctx.fillStyle = "rgba(120, 120, 120, 0.10)"; // 时间行灰色
+          ctx.fillStyle = canvasColor("surface");
         } else {
-          ctx.fillStyle = "rgba(110, 140, 120, 0.08)"; // 内容行
+          ctx.fillStyle = canvasColor("panel");
         }
         ctx.fillRect(0, y, w, rh);
         // 行分隔线
@@ -1283,13 +1316,13 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
         ctx.lineWidth = 1;
         ctx.strokeRect(x, laneTop, Math.max(cw, 2), h);
         // 选中时把手 10px(修剪触发区),hover 侧高亮
-        ctx.fillStyle = hoverEdge ? canvasColor("accent", "#ffd75e") : "rgba(255,215,94,0.45)";
+        ctx.fillStyle = hoverEdge ? canvasColor("accent") : canvasColor("accentDim");
         ctx.fillRect(x, laneTop, 10, h);
         ctx.fillRect(x + Math.max(cw, 2) - 10, laneTop, 10, h);
         ctx.lineWidth = 1;
       }
       if (x + cw > sx && x < sx + viewW && h >= 18) {
-        ctx.fillStyle = "#dfe3ea";
+        ctx.fillStyle = canvasColor("clipTxt");
         ctx.font = `${Math.min(11, h - 6)}px sans-serif`;
         const asset = docIndex.assetsById.get(clip.asset.asset_id);
         const name = asset?.name ?? asset?.path.split("/").pop() ?? clip.id;
@@ -1415,12 +1448,47 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
 
       const gx = ghost.start * pxPerTick;
       const gw = ghost.duration * pxPerTick;
-      ctx.fillStyle = "rgba(126, 168, 255, 0.35)";
-      ctx.fillRect(gx, gy, Math.max(gw, 2), gh);
-      ctx.strokeStyle = "#7ea8ff";
-      ctx.setLineDash([4, 3]);
-      ctx.strokeRect(gx, gy, Math.max(gw, 2), gh);
-      ctx.setLineDash([]);
+      if (ghost.insert) {
+        const { blocks, total, slot } = ghost.insert;
+        const accent = canvasColor("accent", "#ffd75e");
+        ctx.save();
+        ctx.font = "12px sans-serif";
+        // 预演每个镜头的实际起止，沿用原编号，避免重复素材只靠文件名辨认。
+        for (const [index, block] of blocks.entries()) {
+          const x = block.start * pxPerTick;
+          const w = block.duration * pxPerTick;
+          if (x + w < sx || x > sx + viewW) continue;
+          ctx.fillStyle = index === slot ? accent : "rgba(22, 24, 30, 0.94)";
+          ctx.fillRect(x, gy + gh - 22, Math.max(1, w - 1), 22);
+          if (w < 21) continue;
+          const assetId = docIndex.clipsById.get(block.id)?.asset.asset_id;
+          const asset = assetId && docIndex.assetsById.get(assetId);
+          const name = asset && (asset.name || asset.path.split(/[\/]/).pop());
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x + 3, gy + gh - 22, w - 6, 22);
+          ctx.clip();
+          ctx.fillStyle = index === slot ? canvasColor("accent-ink", "#151515") : "#ffffff";
+          ctx.fillText(String(block.original) + "  " + (name || ""), Math.max(x, sx) + 5, gy + gh - 7);
+          ctx.restore();
+        }
+        const label = "插到第 " + (slot + 1) + " 段 · 全片 " + (total / tps).toFixed(2) + " 秒";
+        const width = ctx.measureText(label).width + 14;
+        const left = Math.max(sx, Math.min(gx + 4, sx + viewW - width));
+        ctx.fillStyle = "rgba(22, 24, 30, 0.95)";
+        ctx.fillRect(left, gy - 24, width, 22);
+        ctx.fillStyle = accent;
+        ctx.fillText(label, left + 7, gy - 9);
+        ctx.fillRect(gx, gy, 3, gh);
+        ctx.restore();
+      } else {
+        ctx.fillStyle = "rgba(126, 168, 255, 0.35)";
+        ctx.fillRect(gx, gy, Math.max(gw, 2), gh);
+        ctx.strokeStyle = "#7ea8ff";
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(gx, gy, Math.max(gw, 2), gh);
+        ctx.setLineDash([]);
+      }
     }
 
     // 修剪预览
@@ -1548,7 +1616,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
       if (!e.ctrlKey) return; // 非缩放:交还原生滚动(当前组件滚动条)
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.12 : 0.89;
-      setPxPerTick((p) => Math.min(4, Math.max(0.1, p * factor)));
+      setPxPerTick((p) => Math.min(100, Math.max(0.001, p * factor)));
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
@@ -2162,9 +2230,10 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
       // 不做"对重叠块贴缘"传送:块一长虚影会飞到远处,且与落点级联推挤
       // (cascadePushBlocks/后端 fixup)语义冲突 —— 所见(虚影)即所放(落点)。
       const rawStart = Math.max(0, snapTicks(Math.max(0, t - grab), blockClipIds(d.clipId)));
+      const insert=ripple&&ok&&ghostTrack?.id===clip.track_id&&!moveGroupRef.current?.ids.length ? insertion(doc,clip.id,t):undefined;
       setGhost({
-        clipId: d.clipId,
-        start: rawStart,
+        clipId: d.clipId,insert,
+        start: insert?.position??rawStart,
         duration: clip.duration,
         trackIdx: useRow,
         laneOff,
@@ -2177,13 +2246,13 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
       // 可回移的 ticks = 源入点秒数 × tps / speed(越界会让 source_in 变负,破坏块数据)
       const minStart = Math.max(
         0,
-        clip.start - Math.floor((clip.asset.source_in * tps) / (clip.speed || 1))
+        clip.speed===0?0:clip.start - Math.floor((clip.asset.source_in * tps) / clip.speed+1e-6)
       );
       const newStart = Math.min(Math.max(t, minStart), maxStart);
       const rect = canvasRef.current?.getBoundingClientRect();
       const laneGeoTrim = row ? clipLaneGeo(row, clip) : null;
       // 左缘修剪:起点位移(秒)×速度 = 源入点右移量
-      const dIn = ((newStart - clip.start) / tps) * (clip.speed || 1);
+      const dIn = ((newStart - clip.start) / tps) * clip.speed;
       setTrimHint({
         clipId: d.clipId, edge: "left", newStart,
         newDuration: clip.start + clip.duration - newStart,
@@ -2204,7 +2273,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
         clipId: d.clipId, edge: "right", newStart: clip.start,
         newDuration: newEnd - clip.start,
         srcIn: sIn,
-        srcOut: Math.max(sIn + 0.04, (clip.asset.source_out ?? 0) + dOut),
+        srcOut: Math.max(sIn + (clip.speed || 1) / tps, (clip.asset.source_out ?? 0) + dOut),
         x: e.clientX - (rect?.left ?? 0),
         y: laneGeoTrim?.laneTop ?? 0,
       });
@@ -2212,6 +2281,17 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
     }
   }
 
+  function cancelDrag(){
+    dragRef.current=null; moveTargetRef.current=null;moveGroupRef.current=null;downPosRef.current=null;
+    setGhost(null);setTrimHint(null);setDropHint(null);
+  }
+  useEffect(()=>{
+    const stop=(e:KeyboardEvent)=>{
+      if(e.key==="Escape"&&dragRef.current){ e.preventDefault();e.stopImmediatePropagation();cancelDrag(); }
+    };
+    window.addEventListener("keydown",stop,true);
+    return ()=>window.removeEventListener("keydown",stop,true);
+  },[]);
   function onPointerUp(e: React.PointerEvent) {
     if (playheadDragRef.current?.active) {
       playheadDragRef.current = null;
@@ -2335,6 +2415,11 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
         const sib = primaryClip ? siblingClip(primaryClip) : null;
         const fileTarget = docIndex.trackById.get(target.trackId)?.kind === "File";
         const groupMoving = !!group && group.ids.length > 0;
+        const insert=ripple&&!groupMoving&&target.trackId===clip.track_id?insertion(doc,clip.id,ticksFromClientX(e.clientX)):undefined;
+        if(insert&&onMoveClips){
+          if(insert.changed){onMoveClips(insert.moves);onSeek?.(insert.position);}
+          return;
+        }
         // 落点 = 光标位置(扣抓取偏移)+ 磁吸吸附(排除自身块边缘);
         // 与虚影同值,所见即所放。重叠消解交给级联推挤
         // (File 轨:下方 cascadePushBlocks + 后端块级修正;普通轨:后端磁吸推挤)
@@ -2402,18 +2487,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
       if (hint && hint.clipId === d.clipId && hint.newDuration !== d.origDuration) {
         const trimKind = d.kind === "trimL" ? "left" : "right";
         onClipTrim?.(d.clipId, trimKind, hint.newStart, hint.newDuration, ripple);
-        // File 轨双块:trim 时同步兄弟块
-        const primaryClip = docIndex.clipsById.get(d.clipId);
-        const sib = primaryClip ? siblingClip(primaryClip) : null;
-        if (sib && onClipTrim) {
-          if (trimKind === "left") {
-            // 左边缘:兄弟块起点跟随,时长不变
-            onClipTrim(sib.id, "left", hint.newStart, sib.duration, ripple);
-          } else {
-            // 右边缘:兄弟块时长跟随,起点不变
-            onClipTrim(sib.id, "right", sib.start, hint.newDuration, ripple);
-          }
-        }
+        // 原声与补位由后端同一条组合命令处理。
       }
     }
   }
@@ -2636,74 +2710,80 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
       onDragLeave={() => { setDropHint(null); dropTargetRef.current = null; }}
       onDrop={onDrop}
     >
-      <div className="tl-tools" style={{ display: "flex", fontSize: 10, color: "var(--text-dim)", padding: "4px 8px", gap: 2, alignItems: "center" }}>
-        {/* 撤销/重做/分割/复制/删除(与片段菜单同源回调;原型工具条) */}
-        {onUndoRedo && (
-          <>
-            <button className="tl-btn" title="撤销  Ctrl+Z" aria-label="撤销" onClick={onUndoRedo.undo}><ArrowUUpLeft size={14} /></button>
-            <button className="tl-btn" title="重做  Ctrl+Shift+Z" aria-label="重做" onClick={onUndoRedo.redo}><ArrowUUpRight size={14} /></button>
-          </>
-        )}
+      <div className="tl-tools">
         {onEditOps && (
           <>
-            <span className="tl-sep" />
-            <button className="tl-btn" title="分割选中片段  S" aria-label="分割选中片段" disabled={!selectedClipIds?.length} onClick={onEditOps.split}><Scissors size={14} /></button>
-            <button className="tl-btn" title="删除选中片段  Delete" aria-label="删除选中片段" disabled={!selectedClipIds?.length} onClick={onEditOps.remove}><Trash size={14} /></button>
+            <button className="tl-btn" title={splitHint || "分割选中片段  S"} aria-label="分割选中片段" disabled={!!splitHint} onClick={onEditOps.split}><Scissors size={14} />分割</button>
+            <button className="tl-btn" title={selectionLocked ? "请先解锁轨道" : "删除选中片段  Delete"} aria-label="删除选中片段" disabled={selectionLocked || !selectedClipIds.length} onClick={onEditOps.remove}><Trash size={14} />删除</button>
           </>
         )}
+        {studioTools}
         <span className="tl-sep" />
         <label className="tl-toggle" title="吸附:拖拽/修剪时吸附到片段边缘与播放头">
           <input type="checkbox" checked={snap} onChange={(e) => setSnap(e.target.checked)} aria-label="吸附" />
-          <Magnet size={14} />
+          <Magnet size={14} /><span className="tl-option-name">吸附</span>
         </label>
         <label className="tl-toggle" title="自动前移:开启后,删除一个视频/音频块、或把它剪短时,同一轨道后面的块会自动往前移动,补上空出来的位置(不留空隙)。关闭后:后面的块原地不动,空位就空着。">
           <input type="checkbox" checked={ripple} onChange={(e) => setRipple(e.target.checked)} aria-label="自动前移" />
-          <ArrowLineLeft size={14} />
+          <ArrowLineLeft size={14} /><span className="tl-option-name">自动前移</span>
         </label>
-        <label className="tl-toggle" title="点击定位:开启后单击时间轴空白处,播放头立即跳到点击位置(拖拽仍为框选;点击片段仍是选中)">
-          <input type="checkbox" checked={clickSeek} onChange={(e) => setClickSeek(e.target.checked)} aria-label="点击定位" />
-          <CursorClick size={14} />
-        </label>
-        <label className="tl-toggle" title="自动跟随时间帧:播放/定位时滚动条自动移动,使播放头处于窗口中心;取消后播放头走出视野即消失">
-          <input type="checkbox" checked={autoFollow} onChange={(e) => setAutoFollow(e.target.checked)} aria-label="自动跟随" />
-          <ArrowsHorizontal size={14} />
-        </label>
-        <label className="tl-toggle" title="元素块预览:开启后片段内显示帧图像/图片/文字/波形等可视化信息;关闭后用按类型着色的纯色块代替(视频蓝/图片青/音频绿/文字紫),节省渲染性能">
-          <input type="checkbox" checked={clipPreview} onChange={(e) => setClipPreview(e.target.checked)} aria-label="元素块预览" />
-          <Monitor size={14} />
-        </label>
-        <span className="tl-sep" />
-        <label className="tl-toggle tl-range" title="轨道高度">
-          <span style={{ fontSize: 10 }}>轨高</span>
+        <Popover
+          trigger="click" placement="bottomLeft" open={optionsOpen} onOpenChange={setOptionsOpen}
+          destroyOnHidden
+          content={
+            <div className="tl-options" role="group" aria-label="时间轴显示选项"
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.stopPropagation();
+                  setOptionsOpen(false);
+                  optionsButton.current?.focus();
+                }
+              }}
+            >
+              <label title="点击定位会让播放头跳到点击位置">
+                <input autoFocus type="checkbox" checked={clickSeek} onChange={e => setClickSeek(e.target.checked)} />
+                点击定位
+              </label>
+              <label title="自动跟随时间帧，让播放头保持在视野内">
+                <input type="checkbox" checked={autoFollow} onChange={e => setAutoFollow(e.target.checked)} />
+                自动跟随
+              </label>
+              <label title="显示片段图像、文字和波形">
+                <input type="checkbox" checked={clipPreview} onChange={e => setClipPreview(e.target.checked)} />
+                显示缩略图
+              </label>
+              <label>轨道高度
+                <input type="range" min={MIN_TRACK_H} max={120} value={trackH} onChange={e => setTrackH(Number(e.target.value))} />
+              </label>
+            </div>
+          }
+        >
+          <button ref={optionsButton} className="tl-btn" aria-expanded={optionsOpen} aria-label="时间轴更多选项">
+            更多 <CaretDown size={12}/>
+          </button>
+        </Popover>
+        {!studioTools && <span style={{ flex: 1 }} />}
+        <div className="tl-range" title="时间轴缩放(也支持 Ctrl+滚轮)">
+          {studioTools ? <button type="button" className="btn icon sm" title="缩小时间轴" aria-label="缩小时间轴" onClick={()=>setPxPerTick(Math.max(.001, pxPerTick / 1.25))}>−</button> : <span>缩放</span>}
           <input
             type="range"
-            min={MIN_TRACK_H}
-            max={120}
-            value={trackH}
-            onChange={(e) => setTrackH(Number(e.target.value))}
-            style={{ width: 56 }}
-            title="轨道高度"
-          />
-        </label>
-        <label className="tl-toggle tl-range" title="时间轴缩放(也支持 Ctrl+滚轮)">
-          <span style={{ fontSize: 10 }}>缩放</span>
-          <input
-            type="range"
-            min={-1}
+            aria-label="时间轴缩放"
+            style={{ width: 80, "--fill": ((Math.log10(pxPerTick) + 3) / 5) * 100 + "%" } as React.CSSProperties}
+            min={-3}
             max={2}
             step={0.05}
             value={Math.log10(pxPerTick)}
             onChange={(e) => setPxPerTick(Math.pow(10, Number(e.target.value)))}
-            style={{ width: 80 }}
             title="时间轴缩放(也支持 Ctrl+滚轮)"
           />
-        </label>
-        <span style={{ flex: 1 }} />
+          {studioTools && <button type="button" className="btn icon sm" title="放大时间轴" aria-label="放大时间轴" onClick={()=>setPxPerTick(Math.min(100, pxPerTick * 1.25))}>+</button>}
+        </div>
+        <button className="tl-btn" disabled={!contentEndTick} onClick={fitTimeline} title="缩放时间轴以显示全部片段">适合全片</button>
         <span className="tl-tc" style={{ fontFamily: "var(--mono, monospace)", fontSize: 11, fontVariantNumeric: "tabular-nums" }}>
           {fmtTicks(playheadTicks, tps)} <span style={{ color: "var(--text-dim)" }}>/ 内容 {fmtTicks(contentEndTick, tps)}</span>
         </span>
       </div>
-      {/* 刻度尺+轨道统一包裹:播放头作为单一元素横跨上刻度尺/轨道/下刻度尺 */}
+      {/* 刻度尺+轨道统一包裹:播放头作为单一元素横跨刻度尺和轨道 */}
       <div style={{ position: "relative", flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
       {/* 顶部刻度尺行(图层区上方):左侧创建图层按钮 + 右侧刻度 */}
       <div style={{ display: "flex", flexShrink: 0 }}>
@@ -2730,10 +2810,10 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
         </div>
         <div style={{ flex: 1, minWidth: 0 }}>
           <RulerBar
-            num={doc.timebase.num}
+            num={tps}
             pxPerTick={pxPerTick}
             scrollX={scrollX}
-            viewW={viewWRef.current}
+            viewW={viewSize.width}
             contentW={contentW}
             hang
             onSeekTicks={onSeek}
@@ -2804,18 +2884,19 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
                       }}
                     >
                       {/* 轨道级操作行:名称+拖拽排序左置;锁定+删除右贴边 */}
-                      <span title="拖动排序轨道" draggable onDragStart={(ev) => { ev.dataTransfer.setData("application/x-veditor-track", String(ti)); ev.dataTransfer.effectAllowed = "move"; reorderFrom.current = ti; reorderDropped.current = false; setReorderHint(ti); }} onDragEnd={() => { const from = reorderFrom.current; if (from !== null && !reorderDropped.current) { const insert = reorderInsertRef.current; if (insert !== null) { const toIdx = insertToMoveIdx(from, insert); if (toIdx !== null) onReorderTrack?.(from, toIdx); } } reorderFrom.current = null; reorderDropped.current = false; reorderInsertRef.current = null; setReorderInsert(null); setReorderHint(null); }} style={{ cursor: "grab", alignSelf: "center", color: reorderHint === ti ? "var(--accent)" : "#565b66", fontSize: 13, lineHeight: "6px", letterSpacing: "1px", userSelect: "none", paddingLeft: 2 }}>
+                      <span title="拖动排序轨道" draggable onDragStart={(ev) => { ev.dataTransfer.setData("application/x-veditor-track", String(ti)); ev.dataTransfer.effectAllowed = "move"; reorderFrom.current = ti; reorderDropped.current = false; setReorderHint(ti); }} onDragEnd={() => { const from = reorderFrom.current; if (from !== null && !reorderDropped.current) { const insert = reorderInsertRef.current; if (insert !== null) { const toIdx = insertToMoveIdx(from, insert); if (toIdx !== null) onReorderTrack?.(from, toIdx); } } reorderFrom.current = null; reorderDropped.current = false; reorderInsertRef.current = null; setReorderInsert(null); setReorderHint(null); }} style={{ cursor: "grab", alignSelf: "center", color: reorderHint === ti ? "var(--accent)" : "var(--text-dim)", fontSize: 13, lineHeight: "6px", letterSpacing: "1px", userSelect: "none", paddingLeft: 2 }}>
                         {'\u2630'}
                       </span>
                       <div style={{ flex: 1, display: "flex", flexDirection: "column", justifyContent: "center", minWidth: 0 }}>
                         {renamingTrack === track.id ? (
                           <input className="ti sm" style={{ width: "100%" }} autoFocus value={renameDraft} onChange={(e) => setRenameDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { onRenameTrack?.(track.id, renameDraft.trim() || track.name); setRenamingTrack(null); } if (e.key === "Escape") setRenamingTrack(null); }} onBlur={() => { onRenameTrack?.(track.id, renameDraft.trim() || track.name); setRenamingTrack(null); }} />
                         ) : (
-                          <span style={{ color: "#c8cdd8", fontSize: 10, lineHeight: "14px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }} title="双击重命名" onDoubleClick={() => { setRenamingTrack(track.id); setRenameDraft(track.name); }}>
+                          <span className="tl-track-name" title="双击重命名" onDoubleClick={() => { setRenamingTrack(track.id); setRenameDraft(track.name); }}>
                             {track.name}
                           </span>
                         )}
                       </div>
+                      {track.id === mainId && <span className="tl-main-label">主画面</span>}
                       <button className={`mini-icon${track.locked ? " on" : ""}`} style={{ alignSelf: "center" }} onClick={() => onToggleTrack?.(track.id, "locked")} title={track.locked ? "解锁轨道" : "锁定轨道"}>
                         {track.locked ? <Lock size={11} weight="fill" /> : <LockOpen size={11} />}
                       </button>
@@ -2864,16 +2945,16 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
                       {ti === doc.tracks.length - 1 && reorderInsert === ti + 1 && cH === videoRowH + audioRowH && (
                         <div style={{ position: "absolute", bottom: -2, left: 4, right: 4, height: 3, background: "var(--accent)", borderRadius: "var(--radius-ctl)", boxShadow: "0 0 6px #ffd75e88", zIndex: 2 }} />
                       )}
-                      <div style={{ width: 20, flexShrink: 0 }} />
+                      <div className="track-inset" />
                       <div style={{ flex: 1, display: "flex", alignItems: "center", minWidth: 0 }}>
-                        <span style={{ fontSize: 9, color: "var(--text-dim)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                        <span className="track-count">
                           共{(docIndex.fileBlocks.get(track.id) ?? []).length}个元素
                         </span>
                       </div>
                       {/* 按元素类型的合成开关:关闭的类型不在预览显示/不导出 */}
                       <button
                         className={`kind-toggle${track.video_on !== false ? " on" : ""}`}
-                        style={{ alignSelf: "center", color: track.video_on !== false ? "#5f9e73" : undefined }}
+                        aria-pressed={track.video_on !== false}
                         title={track.video_on !== false ? "视频元素参与合成(点击关闭)" : "视频元素已关闭(点击开启)"}
                         onClick={() => onToggleTrackMedia?.(track.id, "video")}
                       >
@@ -2881,7 +2962,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
                       </button>
                       <button
                         className={`kind-toggle${track.audio_on !== false ? " on" : ""}`}
-                        style={{ alignSelf: "center", color: track.audio_on !== false ? "#5f83b8" : undefined }}
+                        aria-pressed={track.audio_on !== false}
                         title={track.audio_on !== false ? "音频元素参与合成(点击关闭)" : "音频元素已关闭(点击开启)"}
                         onClick={() => onToggleTrackMedia?.(track.id, "audio")}
                       >
@@ -2889,7 +2970,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
                       </button>
                       <button
                         className={`kind-toggle${track.image_on !== false ? " on" : ""}`}
-                        style={{ alignSelf: "center", color: track.image_on !== false ? "#c39bff" : undefined }}
+                        aria-pressed={track.image_on !== false}
                         title={track.image_on !== false ? "图片元素参与合成(点击关闭)" : "图片元素已关闭(点击开启)"}
                         onClick={() => onToggleTrackMedia?.(track.id, "image")}
                       >
@@ -2897,7 +2978,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
                       </button>
                       <button
                         className={`kind-toggle${track.text_on !== false ? " on" : ""}`}
-                        style={{ alignSelf: "center", color: track.text_on !== false ? "#ffb84d" : undefined }}
+                        aria-pressed={track.text_on !== false}
                         title={track.text_on !== false ? "文字元素参与合成(点击关闭)" : "文字元素已关闭(点击开启)"}
                         onClick={() => onToggleTrackMedia?.(track.id, "text")}
                       >
@@ -2946,7 +3027,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
                     {ti === doc.tracks.length - 1 && reorderInsert === ti + 1 && vH === trackH && (
                       <div style={{ position: "absolute", bottom: -2, left: 4, right: 4, height: 3, background: "var(--accent)", borderRadius: "var(--radius-ctl)", boxShadow: "0 0 6px #ffd75e88", zIndex: 2 }} />
                     )}
-                    <span title="拖动排序轨道" draggable onDragStart={(ev) => { ev.dataTransfer.setData("application/x-veditor-track", String(ti)); ev.dataTransfer.effectAllowed = "move"; reorderFrom.current = ti; reorderDropped.current = false; setReorderHint(ti); }} onDragEnd={() => { const from = reorderFrom.current; if (from !== null && !reorderDropped.current) { const insert = reorderInsertRef.current; if (insert !== null) { const toIdx = insertToMoveIdx(from, insert); if (toIdx !== null) onReorderTrack?.(from, toIdx); } } reorderFrom.current = null; reorderDropped.current = false; reorderInsertRef.current = null; setReorderInsert(null); setReorderHint(null); }} style={{ cursor: "grab", alignSelf: "center", color: reorderHint === ti ? "var(--accent)" : "#565b66", fontSize: 13, lineHeight: "6px", letterSpacing: "1px", userSelect: "none", paddingLeft: 2 }}>
+                    <span title="拖动排序轨道" draggable onDragStart={(ev) => { ev.dataTransfer.setData("application/x-veditor-track", String(ti)); ev.dataTransfer.effectAllowed = "move"; reorderFrom.current = ti; reorderDropped.current = false; setReorderHint(ti); }} onDragEnd={() => { const from = reorderFrom.current; if (from !== null && !reorderDropped.current) { const insert = reorderInsertRef.current; if (insert !== null) { const toIdx = insertToMoveIdx(from, insert); if (toIdx !== null) onReorderTrack?.(from, toIdx); } } reorderFrom.current = null; reorderDropped.current = false; reorderInsertRef.current = null; setReorderInsert(null); setReorderHint(null); }} style={{ cursor: "grab", alignSelf: "center", color: reorderHint === ti ? "var(--accent)" : "var(--text-dim)", fontSize: 13, lineHeight: "6px", letterSpacing: "1px", userSelect: "none", paddingLeft: 2 }}>
                       {'\u2630'}
                     </span>
                     <div style={{ flex: 1, display: "flex", flexDirection: "column", justifyContent: "center", minWidth: 0 }}>
@@ -3004,7 +3085,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
             (e.target as HTMLElement).releasePointerCapture(e.pointerId);
             headWDrag.current = null;
           }}
-          onDoubleClick={() => setHeadW(210)}
+          onDoubleClick={() => setHeadW(defaultHeadWidth)}
         >
           <div
             style={{
@@ -3070,6 +3151,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
               }}
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
+              onPointerCancel={cancelDrag}
               onPointerUp={onPointerUp}
               onPointerLeave={(e) => {
                 if (!dragRef.current) setHoverEdge(null);
@@ -3116,24 +3198,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
         </div>
       </div>
 
-      {/* 底部刻度尺(固定在轨道列表下边缘)+ 横向滚动条 */}
-      <div style={{ display: "flex", flexShrink: 0 }}>
-        <div style={{ width: headW + 6, flexShrink: 0, background: "var(--header)", borderTop: "1px solid var(--border)" }} />
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <RulerBar
-            num={doc.timebase.num}
-            pxPerTick={pxPerTick}
-            scrollX={scrollX}
-            viewW={viewWRef.current}
-            contentW={contentW}
-            onSeekTicks={onSeek}
-            scrubRef={rulerScrubRef}
-            range={selRange}
-          />
-        </div>
-      </div>
-
-      {/* 播放头:单一完整元素(红竖线 + 上下三角),横跨刻度尺与轨道区、
+      {/* 播放头:单一完整元素(竖线与定位标),横跨刻度尺与轨道区、
           置于所有层之上不被遮挡;仅内容区宽度内绘制(pointerEvents none,
           点击/拖拽仍由下方 canvas 的 6px 触发区处理) */}
       <div
@@ -3160,31 +3225,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
             transform: `translateX(${playheadTicks * pxPerTick - scrollX}px)`,
           }}
         >
-          <div style={{ position: "absolute", top: 0, bottom: 0, left: 0, width: 2, background: "#ff5f5f" }} />
-          <div
-            style={{
-              position: "absolute",
-              top: 0,
-              left: -4,
-              width: 0,
-              height: 0,
-              borderLeft: "5px solid transparent",
-              borderRight: "5px solid transparent",
-              borderTop: "6px solid #ff5f5f",
-            }}
-          />
-          <div
-            style={{
-              position: "absolute",
-              bottom: 0,
-              left: -4,
-              width: 0,
-              height: 0,
-              borderLeft: "5px solid transparent",
-              borderRight: "5px solid transparent",
-              borderBottom: "6px solid #ff5f5f",
-            }}
-          />
+          <div className="playhead-stem" />
         </div>
       </div>
       </div>
@@ -3388,7 +3429,7 @@ const canvasRef = useRef<HTMLCanvasElement>(null);
   );
 }
 
-/// 时间刻度行:固定在编辑窗上/下边缘,横向跟随画布滚动(仅渲染视口内刻度)。
+/// 时间刻度行:固定在编辑窗上边缘,横向跟随画布滚动(仅渲染视口内刻度)。
 function RulerBar({
   num,
   pxPerTick,
@@ -3435,10 +3476,11 @@ function RulerBar({
   }
   const minorStep = labelStep / 5;
   const fmtLabel = (secs: number): string => {
-    if (labelStep < 1) return `${Math.round(secs * 1000)}ms`;
-    if (labelStep < 60) return `${Number(secs.toFixed(2))}s`;
-    if (labelStep < 3600) return `${Number((secs / 60).toFixed(2))}m`;
-    return `${Number((secs / 3600).toFixed(2))}h`;
+    const time = Math.round(secs * 100);
+    const m = String(Math.floor(time / 6000)).padStart(2, "0");
+    const s = String(Math.floor(time / 100) % 60).padStart(2, "0");
+    const fraction = labelStep < 1 ? "." + String(time % 100).padStart(2, "0") : "";
+    return m + ":" + s + fraction;
   };
   const startSecs = scrollX / pxPerSec;
   const endSecs = (scrollX + viewW) / pxPerSec;
@@ -3455,22 +3497,22 @@ function RulerBar({
         style={{
           position: "absolute",
           left: x,
-          ...(hang ? { top: 0 } : { bottom: 0 }),
+          ...(hang ? { bottom: 0 } : { top: 0 }),
           width: 1,
-          height: isMajor ? 16 : 8,
+          height: isMajor ? 11 : 6,
           background: "var(--border-strong)",
         }}
       />
     );
-    if (isMajor) {
+    if (isMajor && x + 4 + fmtLabel(secs).length * 7 < viewW) {
       ticks.push(
         <span
+          className="tl-ruler-label"
           key={`l${i}`}
           style={{
             position: "absolute",
             left: x + 4,
-            ...(hang ? { top: 20 } : { bottom: 20 }),
-            fontSize: 10,
+            ...(hang ? { top: 1 } : { bottom: 1 }),
             color: "var(--text-dim)",
             userSelect: "none",
           }}

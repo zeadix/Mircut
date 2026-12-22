@@ -1,13 +1,13 @@
 import { create } from "zustand";
 import * as api from "./api";
-import { buildFileBlocks } from "./snap";
+
 import type { Document } from "./types";
 
 /**
  * 编辑器全局状态(Zustand):文档真值 + 选中 + 播放控制。
  * 目标:
  * - 消除 App->Timeline/Preview/Inspector 的选中态穿透传参
- * - refresh 仍走 150ms 节流(避免抖动),但订阅组件各自精确更新
+ * - 合并同时在途的读取，等待最新工程到达后再完成 refresh
  * - 播放头保持 ref 直写 + 5Hz 低频 state(渲染性能不回退)
  */
 interface EditorState {
@@ -38,7 +38,7 @@ interface EditorState {
   /// 移除选中(删除片段后清理)。
   pruneSelected: (validIds: Set<string>) => void;
 
-  /// 拉取文档(150ms 节流合并,归一化 File 轨 lane)。
+  /// 拉取最新文档并归一化 File 轨 lane。
   refresh: () => Promise<void>;
 }
 
@@ -47,35 +47,20 @@ export function normalizeDocForTest(d: Document): Document {
   return normalizeDoc(d);
 }
 
-function normalizeDoc(d: Document): Document {
+export function normalizeDoc(d: Document): Document {
   for (const c of d.clips) {
     const track = d.tracks.find((t) => t.id === c.track_id);
     if (track?.kind === "File" && (c.lane === null || c.lane === undefined)) {
       c.lane = "Video";
     }
   }
-  // File 轨块级对齐:音频 start/duration 对齐视频(与后端 fixup 同语义)。
-  // 保证渲染/命中/交互三者几何一致;后端残留的配对漂移不会拖垮 UI。
-  for (const track of d.tracks) {
-    if (track.kind !== "File") continue;
-    for (const b of buildFileBlocks(d.clips, track.id)) {
-      if (!b.videoId || !b.audioId) continue;
-      const v = d.clips.find((c) => c.id === b.videoId)!;
-      const a = d.clips.find((c) => c.id === b.audioId)!;
-      if (a.start !== v.start) a.start = v.start;
-      if (a.duration !== v.duration) a.duration = v.duration;
-    }
-  }
   return d;
 }
 
-let refreshLast = 0;
-let refreshTimer: ReturnType<typeof setTimeout> | null = null;
-let refreshPending = false;
-/// 刷新请求进行中又有编辑到达:置位,本次完成后立刻补拉(修复「编辑后的 UI 回弹/陈旧」)
+let currentRefresh: Promise<void> | null = null;
 let refreshQueued = false;
 
-export const useEditor = create<EditorState>((set, get) => ({
+export const useEditor = create<EditorState>((set) => ({
   doc: null,
   selected: [],
   playing: false,
@@ -120,41 +105,38 @@ export const useEditor = create<EditorState>((set, get) => ({
       return next.length === s.selected.length ? s : { selected: next };
     }),
 
-  refresh: async () => {
-    // 节流合并:150ms 内多次编辑只拉一次;已在等待则跳过
-    const now = Date.now();
-    const gap = now - refreshLast;
-    if (gap < 150) {
-      if (!refreshPending) {
-        refreshPending = true;
-        refreshTimer = setTimeout(() => {
-          refreshPending = false;
-          void get().refresh();
-        }, 150 - gap);
-      }
-      return;
-    }
-    refreshLast = now;
-    if (get().refreshing) {
+  refresh: () => {
+    if (currentRefresh) {
       refreshQueued = true;
-      return;
+      return currentRefresh;
     }
-    set({ refreshing: true });
-    try {
-      const d = await api.getDocument();
-      const doc = normalizeDoc(d);
-      // 清理已不存在片段的选中态
-      const valid = new Set(doc.clips.map((c) => c.id));
-      get().pruneSelected(valid);
-      set({ doc });
-    } catch {
-      /* 后端不可用时保持现状 */
-    } finally {
-      set({ refreshing: false });
-      if (refreshQueued) {
-        refreshQueued = false;
-        void get().refresh();
+    // 同一时刻只发一个 IPC。若等待中发生新修改，丢弃过期结果并立即补读。
+    // 所有调用者都等待最后一次读取，撤销后可立刻继续修剪。
+    currentRefresh = Promise.resolve().then(async () => {
+      set({ refreshing: true });
+      try {
+        do {
+          refreshQueued = false;
+          let latest: Document;
+          try {
+            latest = await api.getDocument();
+          } catch {
+            // 读取失败保留原工程，新排队的修改仍需重试。
+            continue;
+          }
+          if (refreshQueued) continue;
+          const doc = normalizeDoc(latest);
+          const valid = new Set(doc.clips.map(c => c.id));
+          set(state => {
+            const remaining = state.selected.filter(id => valid.has(id));
+            return { doc, selected: remaining.length === state.selected.length ? state.selected : remaining };
+          });
+        } while (refreshQueued);
+      } finally {
+        currentRefresh = null;
+        set({ refreshing: false });
       }
-    }
+    });
+    return currentRefresh;
   },
 }));

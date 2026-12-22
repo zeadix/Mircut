@@ -19,9 +19,9 @@ const PALETTES: Record<Theme, Palette> = {
     surface: "#26262b", elev: "#26262b", primary: "#f5b544", ok: "#39c99a",
   },
   light: {
-    bg: "#e9e9ec", panel: "#f7f7f9", header: "#f7f7f9", card: "#ffffff",
-    border: "#d9dade", borderStrong: "#b9bcc4", text: "#1a1a1f", textDim: "#585862",
-    surface: "#e9e9ee", elev: "#ffffff", primary: "#eb9f1f", ok: "#0b9c74",
+    bg: "#f0f1f4", panel: "#ffffff", header: "#ffffff", card: "#ffffff",
+    border: "#e2e5ea", borderStrong: "#c9ccd3", text: "#20232b", textDim: "#5a606d",
+    surface: "#f3f5f8", elev: "#ffffff", primary: "#d13c2d", ok: "#0b9c74",
   },
   film: {
     bg: "#110e0b", panel: "#191511", header: "#191511", card: "#211c17",
@@ -40,6 +40,7 @@ export function buildAntdTheme(theme: Theme, accent?: string): ThemeConfig {
   return {
     algorithm: dark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
     token: {
+      motion: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
       colorPrimary: primary,
       colorInfo: primary,
       colorSuccess: c.ok,
@@ -49,7 +50,7 @@ export function buildAntdTheme(theme: Theme, accent?: string): ThemeConfig {
       colorTextSecondary: c.textDim,
       colorTextTertiary: c.textDim,
       // 实心按钮文字:琥珀底配深墨字(白字在琥珀底上对比度只有 1.9:1)
-      colorTextLightSolid: "#1c1303",
+      colorTextLightSolid: dark ? "#1c1303" : "#ffffff",
       colorBgBase: c.bg,
       colorBgContainer: c.card,
       colorBgElevated: c.elev,
@@ -57,21 +58,21 @@ export function buildAntdTheme(theme: Theme, accent?: string): ThemeConfig {
       colorBorder: c.borderStrong,
       colorBorderSecondary: c.border,
       borderRadius: 6,
-      controlHeight: 28,
-      fontSize: 12,
+      controlHeight: 30,
+      fontSize: 13,
       fontFamily: "inherit",
       wireframe: false,
     },
     components: {
       Menu: {
-        itemHeight: 30, fontSize: 12, itemMarginInline: 6, itemBorderRadius: 5,
+        itemHeight: 30, fontSize: 13, itemMarginInline: 6, itemBorderRadius: 5,
         itemColor: c.text, itemHoverColor: primary, itemSelectedColor: primary,
         itemSelectedBg: hoverBg,
         popupBg: c.elev,
       },
-      Button: { paddingInlineSM: 8, primaryShadow: "0 2px 6px rgba(0, 0, 0, 0.22)", defaultShadow: "none" },
-      Dropdown: { fontSize: 12 },
-      Modal: { paddingContentHorizontalLG: 20, titleFontSize: 13 },
+      Button: { paddingInlineSM: 8, primaryShadow: "none", defaultShadow: "none" },
+      Dropdown: { fontSize: 13 },
+      Modal: { paddingContentHorizontalLG: 16, titleFontSize: 17 },
       Tooltip: { fontSize: 11 },
       Checkbox: { fontSize: 12 },
       Slider: { handleSize: 12 },

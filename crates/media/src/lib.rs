@@ -10,11 +10,24 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct StreamDisposition {
+    #[serde(default)]
+    pub attached_pic: u8,
+}
+
 /// ffprobe 输出中的单个流(视频/音频通用,字段按需可选)。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Stream {
+    #[serde(default)]
     pub codec_type: String,
+    // 相机素材可能含 ffprobe 无法命名的遥测或时间码流。
+    #[serde(default)]
     pub codec_name: String,
+    #[serde(default)]
+    pub disposition: StreamDisposition,
+    #[serde(default)]
+    pub duration: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     /// 音频采样率(Hz;ffprobe 输出字符串,此处兼容转换)。
@@ -101,7 +114,9 @@ impl MediaInfo {
 
     /// 返回首个视频流。
     pub fn video(&self) -> Option<&Stream> {
-        self.streams.iter().find(|s| s.codec_type == "video")
+        self.streams
+            .iter()
+            .find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0)
     }
 
     /// 返回首个音频流。
@@ -111,7 +126,17 @@ impl MediaInfo {
 
     /// 容器时长(秒),ffprobe 以字符串输出,此处转 f64。
     pub fn duration_secs(&self) -> Option<f64> {
-        self.format.duration.as_ref()?.parse().ok()
+        let valid = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        self.format.duration.as_deref().and_then(valid).or_else(|| {
+            self.streams
+                .iter()
+                .filter(|s| {
+                    matches!(s.codec_type.as_str(), "audio" | "video")
+                        && s.disposition.attached_pic == 0
+                })
+                .filter_map(|s| s.duration.as_deref().and_then(valid))
+                .reduce(f64::max)
+        })
     }
 }
 
@@ -128,13 +153,29 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         ])
         .arg(path)
         .output()
-        .context("启动 ffprobe 夀败,请确认 FFmpeg 已安装并在 PATH 中")?;
+        .context("启动 ffprobe 失败,请确认 FFmpeg 已安装并在 PATH 中")?;
     ensure!(
         out.status.success(),
         "ffprobe 返回非零:{}",
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).context("解析 ffprobe JSON 输出失败")
+}
+
+#[test]
+fn media_with_cover_and_unnamed_data_stream() {
+    let info: MediaInfo = serde_json::from_value(serde_json::json!({
+        "streams":[
+            {"codec_type":"data"},
+            {"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}},
+            {"codec_type":"audio","codec_name":"aac","duration":"5.25"}
+        ],
+        "format":{"duration":"N/A"}
+    }))
+    .unwrap();
+    assert!(info.video().is_none());
+    assert!(info.audio().is_some());
+    assert_eq!(info.duration_secs(), Some(5.25));
 }
 
 /// 缩略图生成参数与产物路径。
@@ -396,8 +437,9 @@ pub fn make_proxy(spec: &ProxySpec) -> Result<PathBuf> {
         std::fs::create_dir_all(parent)?;
     }
     let vf = if spec.max_edge > 0 {
+        // 预览以 JPEG/PNG 显示，不依赖播放器对非方形像素的补偿。
         format!(
-            "scale=min(iw*{m}/ih\\,{m}):min({m}\\,iw*{m}/ih)",
+            "scale='min(iw,{m})':'min(ih,{m})':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
             m = spec.max_edge
         )
     } else {
@@ -430,22 +472,30 @@ pub fn make_proxy(spec: &ProxySpec) -> Result<PathBuf> {
         "-b:a".into(),
         "96k".into(),
     ]);
-    args.push(
-        spec.out_path
-            .to_str()
-            .context("路径含非法 UTF-8 字符")?
-            .into(),
-    );
-    let out = Command::new("ffmpeg")
-        .args(&args)
-        .output()
-        .context("启动 ffmpeg 失败")?;
-    ensure!(
-        out.status.success(),
-        "代理生成失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(spec.out_path.clone())
+    // 预览线程只读取完整代理，避免在 MP4 索引写完前切换到半成品。
+    static NEXT_PROXY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_PROXY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = spec
+        .out_path
+        .with_extension(format!("{}.{}.part.mp4", std::process::id(), seq));
+    let result = (|| {
+        let out = Command::new("ffmpeg")
+            .args(&args)
+            .arg(&partial)
+            .output()
+            .context("启动 ffmpeg 失败")?;
+        ensure!(
+            out.status.success(),
+            "代理生成失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::rename(&partial, &spec.out_path).context("保存代理失败")?;
+        Ok(spec.out_path.clone())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(partial);
+    }
+    result
 }
 
 /// 测试夹具:2 秒 320x240 测试视频(含正弦音轨),缓存于临时目录。
@@ -562,7 +612,9 @@ mod tests {
         let p = make_proxy(&spec).unwrap();
         let info = probe(&p).unwrap();
         let v = info.video().unwrap();
-        assert!(v.height.unwrap() <= 180, "height = {:?}", v.height);
+        let (w, h) = (v.width.unwrap(), v.height.unwrap());
+        assert!(w <= 180 && h <= 180 && w % 2 == 0 && h % 2 == 0);
+        assert!((w as f64 / h as f64 - 4. / 3.).abs() < 0.02, "{w}x{h}");
         assert!(p.exists());
     }
 

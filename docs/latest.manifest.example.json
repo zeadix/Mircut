@@ -1,5 +1,5 @@
 {
-  "_comment": "软件更新清单样例(release CI 自动生成,含 Ed25519 detached 签名 latest.json.sig)。托管于 UPDATE_MANIFEST_URL(app/src-tauri/src/main.rs 常量,即 R2 自定义域)。version 与发布 tag 一致;files 为各平台直链(sha256=安装包,sha256_portable=便携包);history 保留最近若干版供官网展示。",
+  "_comment": "发布工作流生成并签名 latest.json。此示例只展示结构，签名、公钥和摘要为占位符。",
   "version": "0.2.0",
   "date": "2026-09-18",
   "download_url": "https://mircut.zeadix.com/zh/download",
@@ -35,8 +35,40 @@
     {
       "version": "0.1.0",
       "date": "2026-08-30",
-      "changes": ["首个公开版本"],
-      "changes_en": ["First public release"]
+      "changes": [
+        "首个公开版本"
+      ],
+      "changes_en": [
+        "First public release"
+      ]
     }
-  ]
+  ],
+  "updater_pubkey": "EXAMPLE_PUBLIC_KEY",
+  "platforms": {
+    "linux-x86_64-appimage": {
+      "url": "https://mircut.download.zeadix.com/v0.2.0/mircut-v0.2.0-linux-x86_64.AppImage",
+      "signature": "EXAMPLE_SIGNATURE",
+      "sha256": "<64 位十六进制>"
+    },
+    "linux-x86_64-deb": {
+      "url": "https://mircut.download.zeadix.com/v0.2.0/mircut-v0.2.0-linux-amd64.deb",
+      "signature": "EXAMPLE_SIGNATURE",
+      "sha256": "<64 位十六进制>"
+    },
+    "windows-x86_64-msi": {
+      "url": "https://mircut.download.zeadix.com/v0.2.0/mircut-v0.2.0-windows-x64.msi",
+      "signature": "EXAMPLE_SIGNATURE",
+      "sha256": "<64 位十六进制>"
+    },
+    "windows-x86_64-nsis": {
+      "url": "https://mircut.download.zeadix.com/v0.2.0/mircut-v0.2.0-windows-x64-setup.exe",
+      "signature": "EXAMPLE_SIGNATURE",
+      "sha256": "<64 位十六进制>"
+    },
+    "darwin-aarch64-app": {
+      "url": "https://mircut.download.zeadix.com/v0.2.0/mircut-v0.2.0-macos-aarch64.app.tar.gz",
+      "signature": "EXAMPLE_SIGNATURE",
+      "sha256": "<64 位十六进制>"
+    }
+  }
 }

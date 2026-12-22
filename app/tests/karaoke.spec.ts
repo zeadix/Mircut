@@ -9,7 +9,7 @@ import { test, expect } from "@playwright/test";
 test("卡拉OK:文字块开启逐字变色并写入文档", async ({ page }) => {
   await page.goto("/");
   await page.locator(".asset-card").first().waitFor();
-  await page.locator(".asset-card").first().dblclick();
+  // 测试种子自带 c1，追加会把播放头移到新片段。
   await expect(page.locator('[data-veditor-layer="c1"]')).toBeVisible({ timeout: 10000 });
 
   // c1 是视频块无文字:先把 c1 换成文字块(mock 直接改)

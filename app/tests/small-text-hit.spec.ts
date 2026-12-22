@@ -41,15 +41,14 @@ test("小尺寸文字块:可选中、可拖拽移动", async ({ page }) => {
   await page.keyboard.press("m"); // 触发 refresh 载入注入文档
   await page.waitForTimeout(600);
 
-  // 点击预览中央(小文字块所在处)→ 应选中该块(Inspector 标题变为 smallTxt)
+  // 点击预览中央(小文字块所在处)→ 选中小块，画布保持在原位
   const frame = page.locator("[data-veditor-comp-frame]");
   await expect(frame.locator("[data-veditor-layer='smallTxt']")).toBeVisible({ timeout: 5000 });
   const fb = await frame.boundingBox();
   await page.mouse.click(fb!.x + fb!.width / 2, fb!.y + fb!.height / 2);
   await page.waitForTimeout(400);
-  const aside = page.locator("aside").last();
-  // 信息行(ID · 轨道名 · 起始位置)首项即元素 ID
-  await expect(aside.locator('[title*="smallTxt"]')).toBeVisible({ timeout: 3000 });
+  await expect(frame.locator('[data-transform-clip="smallTxt"]')).toBeVisible();
+  expect(await frame.boundingBox()).toEqual(fb);
 
   // 拖拽:按住块中心移动 → rect.x 变化(提交 set_clip_fx)
   await page.mouse.move(fb!.x + fb!.width / 2, fb!.y + fb!.height / 2);
@@ -64,4 +63,6 @@ test("小尺寸文字块:可选中、可拖拽移动", async ({ page }) => {
       { timeout: 5000 }
     )
     .not.toBe(0.5);
+  await page.getByRole("button", {name:"调整",exact:true}).click();
+  await expect(page.locator('aside [title*="smallTxt"]')).toBeVisible();
 });

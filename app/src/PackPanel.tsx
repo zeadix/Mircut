@@ -144,9 +144,9 @@ function PackPanelInner({ doc, playheadRef, onRefresh, onStatus }: Props) {
   }
 
   return (
-    <div style={{ padding: 12, fontSize: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-      <div style={{ display: "flex", gap: 6 }}>
-        <button className="btn" onClick={onImportPack}>导入素材包…</button>
+    <div className="tool-page pack-tools">
+      <div className="tool-buttons">
+        <button className="btn tool-action" onClick={onImportPack}>导入素材包…</button>
         <button className="btn" onClick={load}>刷新</button>
         <button
           className="btn"
@@ -173,14 +173,8 @@ function PackPanelInner({ doc, playheadRef, onRefresh, onStatus }: Props) {
           ))}
         </div>
       )}
-      <div style={{ color: "var(--text-dim)" }}>
-        目录 ~/.veditor/packs/{'/*'}/veditor-pack.json · 贴纸/文字样式/字幕样式点条目即应用到播放头
-      </div>
-      {packs.length === 0 && (
-        <div style={{ color: "var(--text-dim)" }}>
-          暂无素材包:选含 veditor-pack.json 的目录导入
-        </div>
-      )}
+      <h3>本地素材包 · {packs.length}</h3>
+      <p className="tool-note">{packs.length ? "点击贴纸、文字或字幕样式，应用到播放头位置。" : "选择包含 veditor-pack.json 的文件夹，导入贴纸、滤镜或文字样式。"}</p>
       {packs.map((p) => (
         <div key={p.id} className="asset-card" style={{ marginBottom: 6 }}>
           <div

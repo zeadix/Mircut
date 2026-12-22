@@ -1,3 +1,4 @@
+import MEDIA_EXTS from "./mediaExtensions.json";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "./api";
 import type { Document } from "./types";
@@ -5,7 +6,8 @@ import MiniWaveform from "./MiniWaveform";
 import TransPreview from "./TransPreview";
 import PopupPortal from "./PopupPortal";
 import {
-  FolderOpen,
+  FolderOpen, MagnifyingGlass, Star, X, VideoCamera, MusicNotes, Image as Picture,
+  Plus,
   SquaresFour,
   Rows,
   ListDashes,
@@ -18,6 +20,11 @@ import { Dropdown, Modal } from "antd";
 import type { MenuProps } from "antd";
 
 interface Props {
+  studio?: boolean;
+  music?: boolean;
+  previewPath?: string;
+  onClose?: () => void;
+  onStatus?: (message: string) => void;
   doc: Document;
   thumbs: Record<string, string>;
   waveforms: Record<string, number[]>;
@@ -28,7 +35,7 @@ interface Props {
   /// 拖拽开始(id)/结束(null)上报:时间轴据此显示块状落点轮廓
   onDragAsset?: (assetId: string | null) => void;
   onAssetPreview: (p: { path: string; secs: number }) => void;
-  onAddToTimeline: (assetId: string) => void;
+  onAddToTimeline: (assetId: string | string[]) => void;
   onImportPack: () => void;
   onApplyPackItem: (packId: string, item: Record<string, unknown>, kind: string) => void;
   onRefresh: () => Promise<void>;
@@ -39,24 +46,19 @@ interface Props {
   spaceHeld?: boolean;
 }
 
-const MEDIA_EXTS = {
-  video: ["mp4", "mov", "mkv", "webm", "avi", "m4v"],
-  audio: ["mp3", "wav", "aac", "ogg", "flac", "m4a", "opus"],
-  image: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"],
-} as const;
-
 type MediaView = "grid" | "cards" | "list" | "compact";
 
-function mediaKind(a: { path: string }): "video" | "audio" | "image" | "other" {
+function mediaKind(a: { path: string; has_video: boolean; has_audio: boolean }): "video" | "audio" | "image" | "other" {
   const ext = a.path.split(".").pop()?.toLowerCase() ?? "";
-  if ((MEDIA_EXTS.video as readonly string[]).includes(ext)) return "video";
-  if ((MEDIA_EXTS.audio as readonly string[]).includes(ext)) return "audio";
-  if ((MEDIA_EXTS.image as readonly string[]).includes(ext)) return "image";
+  if (MEDIA_EXTS.image.includes(ext) || ext === "svg") return "image";
+  if (a.has_video) return "video";
+  if (a.has_audio) return "audio";
   return "other";
 }
 
 /** 媒体库(左栏):导入(文件/文件夹)/分类浏览/搜索/四种排列形态/素材卡片。 */
 function MediaLibraryInner({
+  studio, music, previewPath, onClose, onStatus,
   doc,
   thumbs,
   waveforms,
@@ -74,6 +76,7 @@ function MediaLibraryInner({
   onDeleteAssetFile,
   spaceHeld = false,
 }: Props) {
+  const [dialogs, dialogHost] = Modal.useModal();
   const [importMenu, setImportMenu] = useState(false);
   const importBtnRef = useRef<HTMLButtonElement>(null);
   /// 内容排列形态:grid 平铺 / cards 卡片列表 / list 文件名列表 / compact 密集。
@@ -84,9 +87,23 @@ function MediaLibraryInner({
   useEffect(() => {
     localStorage.setItem("veditor-media-view", mediaView);
   }, [mediaView]);
-  const [mediaCat, setMediaCat] = useState<
-    "all" | "video" | "audio" | "image" | "templates"
+  const [category, setMediaCat] = useState<
+    "all" | "video" | "audio" | "image" | "templates" | "favorites"
   >("all");
+  const mediaCat = music ? "audio" : category;
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [savingStar, setSavingStar] = useState(false);
+  async function favorite(asset: Document["assets"][number]) {
+    const tags = asset.tags ?? [];
+    setSavingStar(true);
+    try {
+      const next = tags.includes("收藏") ? tags.filter(t => t !== "收藏") : [...tags, "收藏"];
+      if (!await api.setAssetMeta(asset.id, asset.name ?? null, next)) throw Error("无法更新收藏");
+      await onRefresh();
+    } catch (error) { onStatus?.(String(error)); }
+    finally { setSavingStar(false); }
+  }
   /// 素材包(模板分类用)。
   const [packs, setPacks] = useState<api.PackInfo[]>([]);
   /// 切到模板分类时加载/刷新素材包。
@@ -128,11 +145,12 @@ function MediaLibraryInner({
       doc.assets.filter((a) => {
         if (mediaCat !== "all") {
           const kind = mediaKind(a);
+          if (mediaCat === "favorites" && !a.tags?.includes("收藏")) return false;
           if (mediaCat === "audio" && !(kind === "audio" || (a.tags ?? []).includes("音乐"))) return false;
           if (mediaCat === "video" && kind !== "video") return false;
           if (mediaCat === "image" && kind !== "image") return false;
         }
-        if (!mediaQueryDebounced.trim()) return true;
+        if (music || !mediaQueryDebounced.trim()) return true;
         const q = mediaQueryDebounced.trim().toLowerCase();
         return (
           a.path.toLowerCase().includes(q) ||
@@ -140,7 +158,7 @@ function MediaLibraryInner({
           (a.tags ?? []).some((t) => t.toLowerCase().includes(q))
         );
       }),
-    [doc.assets, mediaCat, mediaQueryDebounced]
+    [doc.assets, mediaCat, mediaQueryDebounced, music]
   );
 
   /// 渐进渲染:数百素材时先渲染前 120 张,「显示更多」按需追加。
@@ -165,7 +183,14 @@ function MediaLibraryInner({
   };
   /// 是否显示时长秒数:视频/音频显示;图片/文本不显示。
   const showDuration = (a: { has_video: boolean; has_audio: boolean; path: string }): boolean =>
-    isTextAsset(a) ? false : a.has_video || a.has_audio;
+    !isTextAsset(a) && mediaKind(a) !== "image" && (a.has_video || a.has_audio);
+
+  function durationLabel(duration: number) {
+    if (!studio) return duration.toFixed(1) + "s";
+    if (duration < 1) return duration.toFixed(2) + "s";
+    const seconds = Math.round(duration);
+    return String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
+  }
 
   /// 类型图标色:视频绿 / 音频蓝 / 其他灰(与拖拽虚影配色一致)。
   function kindColor(a: { has_video: boolean; has_audio: boolean }): string {
@@ -216,9 +241,7 @@ function MediaLibraryInner({
   }
 
   async function onBatchAddToTimeline() {
-    for (const id of mediaSel) {
-      onAddToTimeline(id);
-    }
+    onAddToTimeline([...mediaSel]);
     setMediaSel(new Set());
   }
 
@@ -231,11 +254,12 @@ function MediaLibraryInner({
   /// 保存编辑浮窗。
   async function saveAssetEdit() {
     if (!editingAsset) return;
-    await api.setAssetMeta(
+    const saved = await api.setAssetMeta(
       editingAsset,
       assetDraft.name.trim() || null,
       assetDraft.tags.split(/[,，]/).map((t) => t.trim()).filter(Boolean)
     );
+    if (!saved) { onStatus?.("素材已不存在，无法保存修改"); return; }
     setEditingAsset(null);
     await onRefresh();
   }
@@ -245,10 +269,30 @@ function MediaLibraryInner({
     draggable: true,
     onDragStart: mediaDragStart(a),
     onDragEnd: () => onDragAsset?.(null),
-    onDoubleClick: () => onAddToTimeline(a.id),
+    tabIndex: 0,
+    onKeyDown: (e: React.KeyboardEvent) => {
+      if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      if (e.key === "Enter") onAddToTimeline(a.id);
+      else onAssetPreview({ path: a.path, secs: a.duration_secs / 2 });
+    },
+    onDoubleClick: (e: React.MouseEvent) => {
+      if (!(e.target as HTMLElement).closest("button")) onAddToTimeline(a.id);
+    },
     onClick: (e: React.MouseEvent) => onCardClick(e, a.id, a.path, a.duration_secs / 2),
-    title: "拖到时间轴放置;双击追加到末尾;单击预览;Ctrl/Shift 点击多选",
+    title: "单击或空格预览，双击或回车加入时间轴，Ctrl / Shift 多选",
   });
+
+  const starButton = (a: Document["assets"][number]) => studio && (
+    <button className="btn icon sm media-star" disabled={savingStar}
+          aria-pressed={a.tags?.includes("收藏") ?? false} aria-label={`收藏 ${a.name || a.path.split(/[\\/]/).pop()}`}
+          title={a.tags?.includes("收藏") ? "取消收藏" : "收藏素材"}
+          onClick={e => { e.stopPropagation(); if(e.detail <= 1) void favorite(a); }}>
+          <Star weight={a.tags?.includes("收藏") ? "fill" : "regular"}/>
+        </button>
+  );
 
   /// 文件名列表行:左 = 类型图标 + 文件名(超长在大小前截断加…),右 = 大小。
   const listRow = (a: (typeof shownAssets)[number]) => {
@@ -264,11 +308,12 @@ function MediaLibraryInner({
         }}
       >
         <FileIcon size={14} weight="fill" style={{ color: kindColor(a), flexShrink: 0 }} />
-        <span className="media-list-name">{a.name ?? a.path.split("/").pop()}</span>
+        <span className="media-list-name">{a.name ?? a.path.split(/[\\/]/).pop()}</span>
         <span style={{ flexShrink: 0, color: "var(--text-dim)", fontSize: 11 }}>
           {showDuration(a) ? `${a.duration_secs.toFixed(1)}s` : ""}
         </span>
         <span className="media-list-size">{fmtSize(a.size_bytes)}</span>
+        {starButton(a)}
         <button
           className="btn sm"
           style={{ padding: "0 4px", flexShrink: 0, opacity: 0.7 }}
@@ -302,7 +347,8 @@ function MediaLibraryInner({
           <FileIcon size={22} weight="fill" style={{ color: kindColor(a) }} />
         </div>
       )}
-      <span className="media-compact-name">{a.name ?? a.path.split("/").pop()}</span>
+      {starButton(a)}
+      <span className="media-compact-name">{a.name ?? a.path.split(/[\\/]/).pop()}</span>
     </div>
   );
 
@@ -311,6 +357,7 @@ function MediaLibraryInner({
     <FadeContent key={a.id}>
     <div
       className="asset-card"
+      data-previewing={previewPath === a.path}
       {...rowHandlers(a)}
       style={{
         cursor: "grab",
@@ -329,11 +376,21 @@ function MediaLibraryInner({
             {isTextAsset(a) ? "文本" : a.has_video ? "视频" : "音频"}
           </div>
         )}
-        {showDuration(a) && <span className="media-dur">{a.duration_secs.toFixed(1)}s</span>}
+        {starButton(a)}
+        <button className="btn icon sm media-add" title="加入时间轴"
+          aria-label={`加入时间轴 ${a.name || a.path.split(/[\\/]/).pop()}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (e.detail <= 1) onAddToTimeline(a.id);
+          }}>
+          <Plus size={14} weight="bold" />
+        </button>
+        {showDuration(a) && <span className="media-dur">{durationLabel(a.duration_secs)}</span>}
       </div>
-      {/* 文件名:两行完整可读(超出行数截断,悬停 title 显示全名) */}
+      {/* 文件名只占一行，悬停可读完整名称。 */}
       <div className="media-name" title={a.name ?? a.path}>
-        {a.name ?? a.path.split("/").pop()}
+        {studio && (isTextAsset(a) ? <FileIcon /> : mediaKind(a)==="image" ? <Picture /> : a.has_video ? <VideoCamera /> : <MusicNotes />)}
+        <span>{a.name ?? a.path.split(/[\\/]/).pop()}</span>
       </div>
       <div className="media-meta">
         <span>{(a.tags ?? []).length > 0 ? a.tags!.join(" ") : isTextAsset(a) ? "文本" : a.has_video ? (a.width ? `${a.width}×${a.height}` : "视频") : "音频"}</span>
@@ -352,9 +409,9 @@ function MediaLibraryInner({
               if (key === "edit") openAssetEdit(a);
               if (key === "remove") void onRemoveAsset(a.id);
               if (key === "delfile")
-                Modal.confirm({
+                dialogs.confirm({
                   title: "删除文件",
-                  content: `将从磁盘永久删除「${a.name}」,此操作不可撤销。`,
+                  content: `将从磁盘永久删除「${a.name || a.path}」,此操作不可撤销。`,
                   okText: "删除",
                   okButtonProps: { danger: true },
                   cancelText: "取消",
@@ -380,10 +437,10 @@ function MediaLibraryInner({
 
   return (
     <aside
-      style={{ width: "100%", height: "100%", background: "var(--panel)", padding: 8, overflowY: "auto", cursor: spaceHeld ? "grab" : undefined }}
+      className={music ? "media-library music-library" : "media-library"} style={{ cursor: spaceHeld ? "grab" : undefined }}
       onPointerDown={(e) => {
         if (!spaceHeld || e.button !== 0) return;
-        const el = e.currentTarget as HTMLElement;
+        const el = (studio && e.currentTarget.querySelector<HTMLElement>(".media-results")) || e.currentTarget;
         const sx = e.clientX;
         const sy = e.clientY;
         const st = el.scrollTop;
@@ -401,14 +458,20 @@ function MediaLibraryInner({
         el.addEventListener("pointerup", up);
       }}
     >
-      <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+      {dialogHost}
+      <div className="media-actions">
+        {studio && <>
+          <h2>{music ? "音乐" : "项目素材"}{mediaCat !== "templates" && <span className="media-count">{visibleAssets.length}</span>}</h2>
+          {!music && <button ref={searchButton} className="btn icon" title="搜索素材" aria-label="搜索素材" aria-expanded={searchOpen}
+            onClick={() => { if (searchOpen) setMediaQuery(""); setSearchOpen(!searchOpen); }}><MagnifyingGlass/></button>}
+        </>}
         <button
           ref={importBtnRef}
           className="btn"
           title="导入媒体:选择文件(可多选)或文件夹(递归批量)"
           onClick={() => setImportMenu((v) => !v)}
         >
-          <FolderOpen size={14} /> 导入
+          <Plus size={14} /> 导入
         </button>
         <PopupPortal open={importMenu} onClose={() => setImportMenu(false)} anchorRef={importBtnRef} minWidth={190}>
           <button
@@ -434,7 +497,25 @@ function MediaLibraryInner({
             文件夹…(递归批量)
           </button>
         </PopupPortal>
-        <span style={{ flex: 1 }} />
+        {studio && <button className="btn icon" aria-label="收起素材库" title="收起素材库" onClick={onClose}><X/></button>}
+      </div>
+      <div className="media-categories">
+        {!music && ([
+          ["all", "全部"], ["video", "视频"], ["image", "图片"], ["audio", "音频"],
+          ["favorites", "收藏"], ["templates", "模板"],
+        ] as const).map(([k, label]) => (
+          <button key={k} className={`btn sm${mediaCat===k?" on":""}`}
+            aria-pressed={mediaCat===k} onClick={()=>setMediaCat(k)}>
+            {k==="favorites" && <Star/>}{label}
+          </button>
+        ))}
+        {music && <span>项目中的音频</span>}
+      </div>
+      {(!music && (searchOpen || !studio)) && <input className="ti media-search" autoFocus={studio}
+        aria-label="搜索素材" placeholder="搜索素材名称或标签" value={mediaQuery}
+        onChange={e=>setMediaQuery(e.target.value)}
+        onKeyDown={e=>{if(e.key==="Escape"){setMediaQuery("");setSearchOpen(false);searchButton.current?.focus();}}}/>}
+      <div className="media-views">
         {mediaSel.size > 0 && (
           <button
             className="btn"
@@ -455,7 +536,7 @@ function MediaLibraryInner({
             <button
               key={v}
               className={`seg-btn${mediaView === v ? " on" : ""}`}
-              title={tip}
+              title={tip} aria-label={tip}
               aria-pressed={mediaView === v}
               onClick={() => setMediaView(v)}
             >
@@ -471,148 +552,124 @@ function MediaLibraryInner({
           onChange={(e) => onImportFiles(e.target.files)}
         />
       </div>
-      <input
-        className="ti"
-        placeholder="搜索/标签过滤..."
-        value={mediaQuery}
-        onChange={(e) => setMediaQuery(e.target.value)}
-        style={{ width: "100%", marginBottom: 8 }}
-      />
-      <div style={{ display: "flex", gap: 4, marginBottom: 6, flexWrap: "wrap" }}>
-        {([
-          ["all", "全部"],
-          ["video", "视频"],
-          ["audio", "音频"],
-          ["image", "图片"],
-          ["templates", "模板"],
-        ] as const).map(([k, label]) => (
-          <button
-            key={k}
-            className={`btn sm${mediaCat === k ? " on" : ""}`}
-            style={{ borderColor: mediaCat === k ? "var(--primary)" : undefined, color: mediaCat === k ? "var(--primary)" : undefined }}
-            onClick={() => setMediaCat(k)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-      {mediaCat === "templates" ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <button
-            className="btn"
-            onClick={async () => {
-              await onImportPack();
-              try {
-                setPacks(await api.listPacks());
-              } catch {
-                /* 列表刷新失败不阻塞 */
-              }
-            }}
-          >
-            导入素材包…
-          </button>
-          {packs.length === 0 && (
-            <div style={{ color: "var(--text-dim)", fontSize: 11 }}>
-              暂无素材包:~/.veditor/packs 或点上方导入
-            </div>
-          )}
-          {packs.map((p) => (
-            <div key={p.id} className="asset-card">
-              <div style={{ fontSize: 11, color: "var(--text)", marginBottom: 4 }}>
-                {p.name}
-                <span style={{ color: "var(--text-dim)", marginLeft: 6 }}>
-                  {KIND_LABEL[p.kind] ?? p.kind} · {p.items.length}
-                </span>
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4 }}>
-                {p.items.map((it, i) => {
-                  const item = it as Record<string, unknown>;
-                  const st = item.style as Record<string, unknown> | undefined;
-                  if (p.kind === "transitions") {
-                    return (
-                      <TransPreview
-                        key={i}
-                        kind={String(item.kind ?? item.id ?? "fade")}
-                        label={`${String(item.name ?? "")} - 转场预览`}
-                        size={84}
-                      />
-                    );
-                  }
-                  return (
-                    <div
-                      key={i}
-                      draggable
-                      onDragStart={(e) => {
-                        e.dataTransfer.setData(
-                          "application/x-veditor-pack-item",
-                          JSON.stringify({ packId: p.id, item, kind: p.kind })
-                        );
-                        e.dataTransfer.effectAllowed = "copy";
-                      }}
-                      onClick={() => onApplyPackItem(p.id, item, p.kind)}
-                      title={`${String(item.name ?? "")} - 拖到时间轴放置(3s)/单击应用到播放头`}
-                      style={{
-                        cursor: "grab",
-                        borderRadius: "var(--radius-ctl)",
-                        border: "1px solid var(--border)",
-                        height: 52,
-                        display: "flex",
-                        alignItems: "flex-end",
-                        background:
-                          p.kind === "text-styles" || p.kind === "subtitle-styles"
-                            ? String(st?.color ?? "#ffffff")
-                            : p.kind === "filters"
-                              ? "linear-gradient(135deg,#355,#577)"
-                              : "var(--surface)",
-                        borderLeft: `6px solid ${String(st?.outline ?? "#000000")}`,
-                        padding: 2,
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontSize: 9,
-                          color: "var(--text)",
-                          background: "rgba(0,0,0,0.45)",
-                          borderRadius: "var(--radius-ctl)",
-                          padding: "0 4px",
-                          maxWidth: "100%",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {String(item.name ?? "")}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-        </div>
-      ) : mediaView === "list" ? (
-        <div className="media-list">
-          {shownAssets.map((a) => listRow(a))}
-        </div>
-      ) : mediaView === "compact" ? (
-        <div className="media-compact">
-          {shownAssets.map((a) => compactCell(a))}
-        </div>
-      ) : (
-        <div style={{ display: "grid", gridTemplateColumns: mediaView === "grid" ? "repeat(auto-fill, minmax(128px, 1fr))" : "1fr", gap: 10 }}>
-          {shownAssets.map((a) => mediaCard(a))}
-          {visibleAssets.length > shownAssets.length && (
+      <div className="media-results">
+        {mediaCat !== "templates" && !shownAssets.length && <p className="media-empty">
+          {mediaQueryDebounced && !music ? "没有匹配的素材" : mediaCat === "favorites" ? "点击缩略图上的星标收藏素材" :
+            music ? "导入音频文件后，点加号加入时间轴。" : "点击「导入」添加素材"}
+        </p>}
+        {mediaCat === "templates" ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <button
               className="btn"
-              style={{ gridColumn: mediaView === "grid" ? "1 / -1" : undefined, justifySelf: "center", marginTop: 4 }}
-              onClick={() => setRenderLimit((v) => v + 120)}
-              title="渲染更多素材卡片"
+              onClick={async () => {
+                await onImportPack();
+                try {
+                  setPacks(await api.listPacks());
+                } catch {
+                  /* 列表刷新失败不阻塞 */
+                }
+              }}
             >
-              显示更多(还有 {visibleAssets.length - shownAssets.length} 个)
+              导入素材包…
             </button>
-          )}
-        </div>
-      )}
+            {packs.length === 0 && (
+              <div style={{ color: "var(--text-dim)", fontSize: 11 }}>
+                暂无素材包:~/.veditor/packs 或点上方导入
+              </div>
+            )}
+            {packs.map((p) => (
+              <div key={p.id} className="asset-card">
+                <div style={{ fontSize: 11, color: "var(--text)", marginBottom: 4 }}>
+                  {p.name}
+                  <span style={{ color: "var(--text-dim)", marginLeft: 6 }}>
+                    {KIND_LABEL[p.kind] ?? p.kind} · {p.items.length}
+                  </span>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4 }}>
+                  {p.items.map((it, i) => {
+                    const item = it as Record<string, unknown>;
+                    const st = item.style as Record<string, unknown> | undefined;
+                    if (p.kind === "transitions") {
+                      return (
+                        <TransPreview
+                          key={i}
+                          kind={String(item.kind ?? item.id ?? "fade")}
+                          label={`${String(item.name ?? "")} - 转场预览`}
+                          size={84}
+                        />
+                      );
+                    }
+                    return (
+                      <div
+                        key={i}
+                        draggable
+                        onDragStart={(e) => {
+                          e.dataTransfer.setData(
+                            "application/x-veditor-pack-item",
+                            JSON.stringify({ packId: p.id, item, kind: p.kind })
+                          );
+                          e.dataTransfer.effectAllowed = "copy";
+                        }}
+                        onClick={() => onApplyPackItem(p.id, item, p.kind)}
+                        title={`${String(item.name ?? "")} - 拖到时间轴放置(3s)/单击应用到播放头`}
+                        style={{
+                          cursor: "grab",
+                          borderRadius: "var(--radius-ctl)",
+                          border: "1px solid var(--border)",
+                          height: 52,
+                          display: "flex",
+                          alignItems: "flex-end",
+                          background:
+                            p.kind === "text-styles" || p.kind === "subtitle-styles"
+                              ? String(st?.color ?? "#ffffff")
+                              : p.kind === "filters"
+                                ? "linear-gradient(135deg,#355,#577)"
+                                : "var(--surface)",
+                          borderLeft: `6px solid ${String(st?.outline ?? "#000000")}`,
+                          padding: 2,
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontSize: 9,
+                            color: "var(--text)",
+                            background: "rgba(0,0,0,0.45)",
+                            borderRadius: "var(--radius-ctl)",
+                            padding: "0 4px",
+                            maxWidth: "100%",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {String(item.name ?? "")}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : mediaView === "list" ? (
+          <div className="media-list">
+            {shownAssets.map((a) => listRow(a))}
+          </div>
+        ) : mediaView === "compact" ? (
+          <div className="media-compact">
+            {shownAssets.map((a) => compactCell(a))}
+          </div>
+        ) : (
+          <div className={mediaView === "grid" ? "media-grid" : "media-cards"}>
+            {shownAssets.map((a) => mediaCard(a))}
+          </div>
+        )}
+        {mediaCat !== "templates" && visibleAssets.length > shownAssets.length && (
+          <button className="btn" onClick={() => setRenderLimit(v => v + 120)} title="渲染更多素材卡片">
+            显示更多(还有 {visibleAssets.length - shownAssets.length} 个)
+          </button>
+        )}
+      </div>
       {/* 素材编辑浮动窗(独立于面板的 Modal) */}
       <Modal
         open={!!editingAsset}
